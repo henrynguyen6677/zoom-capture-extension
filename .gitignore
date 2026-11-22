@@ -4,3 +4,5 @@ native-host/build/
 native-host/zoom-native-host
 *.zip
 mise.toml
+
+.idea
