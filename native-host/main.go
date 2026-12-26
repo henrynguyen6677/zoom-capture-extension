@@ -11,8 +11,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 )
+
+// version is set from manifest.json at build time (see Makefile).
+var version = "dev"
 
 // --- Chrome Native Messaging Protocol ---
 
@@ -61,12 +65,19 @@ func homeDir() string {
 }
 
 func sanitizeOutput(output string) string {
-	s := strings.TrimSpace(output)
+	// Keep only the last path element so a download can never leave the target directory.
+	s := output[strings.LastIndexAny(output, "/\\")+1:]
+	s = strings.Map(func(r rune) rune {
+		if r < 32 || strings.ContainsRune(`<>:"|?*`, r) {
+			return '_'
+		}
+		return r
+	}, s)
+	s = strings.Trim(s, ". ")
 	if s == "" {
 		return fmt.Sprintf("zoom_recording_%d.mp4", time.Now().Unix())
 	}
-	// Remove leading slashes for safety
-	return strings.TrimLeft(s, "/\\")
+	return s
 }
 
 func getString(m map[string]interface{}, key string) string {
@@ -102,6 +113,75 @@ func getPayload(msg map[string]interface{}) map[string]interface{} {
 	return map[string]interface{}{}
 }
 
+// --- Progress ---
+
+const (
+	progressInterval = 500 * time.Millisecond
+	speedWindow      = 6 // intervals, so the shown speed averages the last 3 seconds
+)
+
+type byteCounter struct{ atomic.Int64 }
+
+func (c *byteCounter) Write(p []byte) (int, error) {
+	c.Add(int64(len(p)))
+	return len(p), nil
+}
+
+type progressSample struct {
+	at    time.Time
+	bytes int64
+}
+
+// addSample appends the sample, drops those older than the window and returns the average bytes per second.
+func addSample(samples []progressSample, s progressSample) ([]progressSample, int64) {
+	samples = append(samples, s)
+	if len(samples) > speedWindow+1 {
+		samples = samples[1:]
+	}
+	elapsed := s.at.Sub(samples[0].at).Seconds()
+	if elapsed <= 0 {
+		return samples, 0
+	}
+	return samples, int64(float64(s.bytes-samples[0].bytes) / elapsed)
+}
+
+// reportProgress sends progress on a timer, so a stalled connection shows its speed dropping to zero.
+// The returned function stops it and waits, so no progress is written after the result message.
+func reportProgress(received *byteCounter, total int64) func() {
+	quit := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		ticker := time.NewTicker(progressInterval)
+		defer ticker.Stop()
+		samples := []progressSample{{time.Now(), 0}}
+		for {
+			select {
+			case <-quit:
+				return
+			case at := <-ticker.C:
+				var speed int64
+				bytes := received.Load()
+				samples, speed = addSample(samples, progressSample{at, bytes})
+				msg := map[string]interface{}{
+					"type":           "progress",
+					"receivedBytes":  bytes,
+					"bytesPerSecond": speed,
+				}
+				if total > 0 {
+					msg["totalBytes"] = total
+					msg["percent"] = min(100, bytes*100/total)
+				}
+				writeMessage(msg)
+			}
+		}
+	}()
+	return func() {
+		close(quit)
+		<-finished
+	}
+}
+
 // --- Actions ---
 
 func downloadWithCurl(payload map[string]interface{}, stream bool) {
@@ -117,7 +197,9 @@ func downloadWithCurl(payload map[string]interface{}, stream bool) {
 
 	home := homeDir()
 	output := sanitizeOutput(getString(payload, "output"))
-	absOutput := filepath.Join(home, output)
+	outputDir := filepath.Join(home, "Downloads")
+	absOutput := filepath.Join(outputDir, output)
+	partPath := absOutput + ".part"
 
 	// Build HTTP request
 	client := &http.Client{
@@ -176,8 +258,12 @@ func downloadWithCurl(payload map[string]interface{}, stream bool) {
 		return
 	}
 
-	// Create output file
-	file, err := os.Create(absOutput)
+	// Write to a .part file so an interrupted download never looks like a finished one
+	err = os.MkdirAll(outputDir, 0o755)
+	var file *os.File
+	if err == nil {
+		file, err = os.Create(partPath)
+	}
 	if err != nil {
 		result := map[string]interface{}{"ok": false, "error": err.Error()}
 		if stream {
@@ -186,51 +272,44 @@ func downloadWithCurl(payload map[string]interface{}, stream bool) {
 		writeMessage(result)
 		return
 	}
-	defer file.Close()
+	completed := false
+	defer func() {
+		file.Close()
+		if !completed {
+			os.Remove(partPath)
+		}
+	}()
 
 	// Download with progress
-	totalBytes := resp.ContentLength
-	var receivedBytes int64
-	buf := make([]byte, 64*1024) // 64KB buffer
-	lastProgress := -1
-
-	for {
-		n, readErr := resp.Body.Read(buf)
-		if n > 0 {
-			if _, writeErr := file.Write(buf[:n]); writeErr != nil {
-				result := map[string]interface{}{"ok": false, "error": writeErr.Error()}
-				if stream {
-					result["type"] = "result"
-				}
-				writeMessage(result)
-				return
-			}
-			receivedBytes += int64(n)
-
-			// Send progress if streaming
-			if stream && totalBytes > 0 {
-				pct := int(receivedBytes * 100 / totalBytes)
-				if pct != lastProgress && pct <= 100 {
-					lastProgress = pct
-					writeMessage(map[string]interface{}{
-						"type":    "progress",
-						"percent": pct,
-					})
-				}
-			}
-		}
-		if readErr != nil {
-			if readErr == io.EOF {
-				break
-			}
-			result := map[string]interface{}{"ok": false, "error": readErr.Error()}
-			if stream {
-				result["type"] = "result"
-			}
-			writeMessage(result)
-			return
-		}
+	var received byteCounter
+	stopProgress := func() {}
+	if stream {
+		stopProgress = reportProgress(&received, resp.ContentLength)
 	}
+	_, err = io.Copy(io.MultiWriter(file, &received), resp.Body)
+	stopProgress()
+	if err != nil {
+		result := map[string]interface{}{"ok": false, "error": err.Error()}
+		if stream {
+			result["type"] = "result"
+		}
+		writeMessage(result)
+		return
+	}
+
+	err = file.Close()
+	if err == nil {
+		err = os.Rename(partPath, absOutput)
+	}
+	if err != nil {
+		result := map[string]interface{}{"ok": false, "error": err.Error()}
+		if stream {
+			result["type"] = "result"
+		}
+		writeMessage(result)
+		return
+	}
+	completed = true
 
 	result := map[string]interface{}{
 		"ok":        true,
@@ -310,7 +389,7 @@ func main() {
 
 	switch action {
 	case "ping":
-		writeMessage(map[string]interface{}{"ok": true, "version": "2.0.0", "runtime": "go"})
+		writeMessage(map[string]interface{}{"ok": true, "version": version, "runtime": "go"})
 
 	case "download_with_curl":
 		downloadWithCurl(getPayload(msg), false)

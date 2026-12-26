@@ -1,284 +1,53 @@
-const capturedLinkEl = document.getElementById("capturedLink");
-const captureMetaEl = document.getElementById("captureMeta");
-const progressCardEl = document.getElementById("progressCard");
-const progressTextEl = document.getElementById("progressText");
-const progressBarEl = document.getElementById("progressBar");
-const downloadStateEl = document.getElementById("downloadState");
-const toastEl = document.getElementById("toast");
-const toastMsgEl = document.getElementById("toastMsg");
-const btnCloseToast = document.getElementById("btnCloseToast");
-const setupDownloadBtnEl = document.getElementById("setupDownloadBtn");
-const setupCardEl = document.getElementById("setupCard");
-const setupDetailsEl = document.getElementById("setupDetails");
-const setupStatusPillEl = document.getElementById("setupStatusPill");
-const historyListEl = document.getElementById("historyList");
+// Donation page. Donate links stay hidden while this is empty.
+const DONATE_URL = "https://paypal.me/henrynguyen6677";
+const DONATE_HIDDEN_KEY = "donate_hint_hidden";
+const HELPER_HIDDEN_KEY = "helper_hint_hidden";
+const HELPER_POLL_MS = 2500;
 
-const btnCapture = document.getElementById("btnCapture");
-const btnDownload = document.getElementById("btnDownload");
-const btnReset = document.getElementById("btnReset");
-const btnCopyLink = document.getElementById("btnCopyLink");
-const btnOpenInline = document.getElementById("btnOpenInline");
-const btnRefreshNative = document.getElementById("btnRefreshNative");
+const REPO = "henrynguyen6677/zoom-capture-extension";
+const RELEASE_BASE = `https://github.com/${REPO}/releases/download/v${chrome.runtime.getManifest().version}`;
+const INSTALL_SH_URL = `${RELEASE_BASE}/install.sh`;
+const HISTORY_LIMIT = 12;
+const OVERWRITE_CONFIRM_MS = 5000;
+
+const $ = (id) => document.getElementById(id);
+const helperStatusEl = $("helperStatus");
+const helperDetailEl = $("helperDetail");
+const helperCardEl = $("helperCard");
+const helperSheetEl = $("helperSheet");
+const capturedLinkEl = $("capturedLink");
+const stageEl = $("stage");
+const stageIconEl = $("stageIcon");
+const progressRingEl = $("progressRing");
+const progressTextEl = $("progressText");
+const speedRowEl = $("speedRow");
+const speedTextEl = $("speedText");
+const sizeTextEl = $("sizeText");
+const downloadStateEl = $("downloadState");
+const donateHintEl = $("donateHint");
+const toastEl = $("toast");
+const toastMsgEl = $("toastMsg");
+const historyListEl = $("historyList");
+const settingsPanelEl = $("settingsPanel");
+
+const btnMain = $("btnMain");
+const btnRecapture = $("btnRecapture");
+const btnCopyLink = $("btnCopyLink");
+const btnOpenInline = $("btnOpenInline");
+const btnSettings = $("btnSettings");
 
 let latestState = null;
-let latestNativeInstalled = null;
-const RELEASE_BASE = "https://github.com/henrynguyen6677/zoom-capture-extension/releases/download/v1.2.1";
+let stateRevision = 0;
+let busy = ""; // "", "capture" or "download"
+let pendingOverwrite = "";
+let overwriteTimer = null;
+let toastTimer = null;
 let historyCheckToken = 0;
 let historyRenderKey = "";
-
-let toastTimer = null;
-let toastCooldown = false;
-
-function hideToast() {
-  if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = null;
-  toastEl.classList.add("hidden");
-  toastMsgEl.textContent = "";
-}
-
-function showToast(message, isError = false) {
-  if (!message) { hideToast(); return; }
-  if (toastCooldown) return;
-  if (toastTimer) clearTimeout(toastTimer);
-  toastMsgEl.textContent = message;
-  toastEl.style.color = isError ? "#ffb4b4" : "#dbe8ff";
-  toastEl.classList.remove("hidden");
-  toastTimer = setTimeout(() => {
-    hideToast();
-    // 1s cooldown after auto-hide
-    toastCooldown = true;
-    setTimeout(() => { toastCooldown = false; }, 1000);
-  }, 6000);
-}
-
-btnCloseToast.addEventListener("click", () => {
-  hideToast();
-  toastCooldown = true;
-  setTimeout(() => { toastCooldown = false; }, 1000);
-});
-
-function formatBytes(value) {
-  if (!value || value <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB"];
-  let idx = 0;
-  let size = value;
-  while (size >= 1024 && idx < units.length - 1) {
-    size /= 1024;
-    idx += 1;
-  }
-  return `${size.toFixed(size >= 100 ? 0 : 1)} ${units[idx]}`;
-}
-
-function computePercent(download) {
-  if (typeof download?.progressPct === "number" && download.progressPct >= 0) {
-    return Math.min(100, Math.floor(download.progressPct));
-  }
-  if (!download || !download.totalBytes || download.totalBytes <= 0) return 0;
-  return Math.min(100, Math.floor((download.receivedBytes / download.totalBytes) * 100));
-}
-
-function statusText(download) {
-  if (!download) return "Ready";
-
-  if (download.status === "idle") return "Ready";
-  if (download.status === "starting") return "Preparing download...";
-  if (download.status === "downloading") {
-    if (typeof download.progressPct === "number" && download.progressPct > 0) {
-      return `Downloading: ${Math.floor(download.progressPct)}%`;
-    }
-    return `Downloading: ${formatBytes(download.receivedBytes)} / ${formatBytes(download.totalBytes)}`;
-  }
-  if (download.status === "complete") {
-    if (download.openPath) {
-      return `Completed: ${download.openPath}`;
-    }
-    return `Completed: ${download.filename || "(unknown file name)"}`;
-  }
-  if (download.status === "open_in_tab") {
-    return "Opened in browser because direct file saving is unavailable for this link.";
-  }
-  if (download.status === "error") {
-    return `Error: ${download.error || "Unknown error"}`;
-  }
-  return "Ready";
-}
-
-function shortenUrl(url, maxLen = 90) {
-  const raw = String(url || "");
-  if (!raw || raw.length <= maxLen) return raw;
-  const head = raw.slice(0, 48);
-  const tail = raw.slice(-30);
-  return `${head}...${tail}`;
-}
-
-function formatTime(ts) {
-  if (!ts) return "";
-  try {
-    return new Date(ts).toLocaleTimeString("en-US", { hour12: false });
-  } catch {
-    return "";
-  }
-}
-
-function fileBaseName(value) {
-  const raw = String(value || "").trim();
-  if (!raw) return "";
-  const normalized = raw.replace(/\\/g, "/");
-  const parts = normalized.split("/").filter(Boolean);
-  return parts.length ? parts[parts.length - 1] : raw;
-}
-
-function renderHistory(list) {
-  const items = (Array.isArray(list) ? list : []).filter((it) => it?.kind === "download");
-  if (!items.length) {
-    historyListEl.innerHTML = '<div class="history-empty">No downloads yet</div>';
-    return;
-  }
-
-  const statusLabel = (s) => {
-    if (s === "complete") return "Done";
-    if (s === "error") return "Failed";
-    if (s === "open_tab") return "Opened in tab";
-    if (s === "ok") return "Captured";
-    return s || "Info";
-  };
-  const sourceText = (it) => shortenUrl(it.url || "", 52) || "";
-  const fileText = (it) => fileBaseName(it.file || it.filePath || "");
-
-  historyListEl.innerHTML = items.slice(0, 12).map((it) => {
-    const time = formatTime(it.at);
-    const status = statusLabel(it.status);
-    const file = fileText(it) || "Downloaded file";
-    const link = sourceText(it);
-    const canOpen = (it.downloadId !== null && it.downloadId !== undefined) || !!it.filePath || String(it.file || "").startsWith("/");
-    const statusCls = it.status === "complete" ? "st-done" : (it.status === "error" ? "st-fail" : "");
-    return `
-      <div class="history-chip" data-history-row-id="${it.id}">
-        <div class="chip-top">
-          <span class="chip-icon">📄</span>
-          <span class="chip-file" data-history-file-id="${it.id}" title="${it.filePath || it.file || ""}">${file}</span>
-          <button class="chip-open-btn" data-open-history-id="${it.id}" ${canOpen ? "" : "disabled"}>Open</button>
-        </div>
-        <div class="chip-meta">${time} · <span class="${statusCls}">${status}</span></div>
-        ${link ? `<div class="chip-link" title="${it.url || ""}">${link}</div>` : ""}
-      </div>`;
-  }).join("");
-}
-
-function blinkSetupCard() {
-  if (!setupCardEl) return;
-  if (latestNativeInstalled === true) return;
-  setupCardEl.classList.remove("blink-alert");
-  // Force reflow to restart animation on repeated failures.
-  void setupCardEl.offsetWidth;
-  setupCardEl.classList.add("blink-alert");
-  setTimeout(() => setupCardEl.classList.remove("blink-alert"), 1600);
-}
-
-function getUninstallCmd() {
-  const os = getOS();
-  if (os === "windows") {
-    return 'Remove-Item -Recurse -Force "$env:LOCALAPPDATA\\zoom-native-host"\nreg delete "HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\com.henry.zoomcurl" /f';
-  }
-  return 'rm -rf ~/.config/zoom-native-host\nrm -f ~/Library/Application\\ Support/Google/Chrome/NativeMessagingHosts/com.henry.zoomcurl.json';
-}
-
-function applyNativeStatus(nativeStatus) {
-  const installed = !!nativeStatus?.installed;
-  latestNativeInstalled = installed;
-  setupCardEl.classList.toggle("ready", installed);
-  setupDetailsEl.classList.toggle("hidden", installed);
-
-  const installedEl = document.getElementById("setupInstalled");
-  if (installedEl) {
-    installedEl.classList.toggle("hidden", !installed);
-    if (installed) {
-      const cmdEl = document.getElementById("uninstallCmd");
-      if (cmdEl) cmdEl.textContent = getUninstallCmd();
-    }
-  }
-
-  if (installed) {
-    setupStatusPillEl.textContent = "Installed ✓";
-    setupStatusPillEl.className = "setup-pill installed";
-    return;
-  }
-
-  setupStatusPillEl.textContent = "Not detected";
-  setupStatusPillEl.className = "setup-pill missing";
-}
-
-async function updateHistoryExistence(list) {
-  const items = (Array.isArray(list) ? list : []).filter((it) => it?.kind === "download").slice(0, 12);
-  const ids = items.map((x) => String(x.id || "")).filter(Boolean);
-  if (!ids.length) return;
-
-  const token = ++historyCheckToken;
-  const res = await send("CHECK_HISTORY_EXISTS", { ids });
-  if (token !== historyCheckToken) return;
-  if (!res.ok || !res.existsById) return;
-
-  for (const id of ids) {
-    const exists = !!res.existsById[id];
-    const row = historyListEl.querySelector(`[data-history-row-id="${id}"]`);
-    const btn = historyListEl.querySelector(`[data-open-history-id="${id}"]`);
-    if (!row || !btn) continue;
-
-    row.classList.toggle("missing", !exists);
-    if (!exists) {
-      btn.setAttribute("disabled", "disabled");
-      btn.title = "File not found";
-    }
-  }
-}
-
-async function getActiveTabId() {
-  return new Promise((resolve) => {
-    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-      const tab = tabs && tabs[0];
-      resolve(tab && typeof tab.id === "number" ? tab.id : null);
-    });
-  });
-}
-
-async function applyState(state) {
-  latestState = state || null;
-  const selected = state?.selectedUrl || "";
-  const hasValidSelected = !!selected && /^https?:\/\//i.test(selected);
-  capturedLinkEl.textContent = selected ? shortenUrl(selected) : "No link captured yet";
-  capturedLinkEl.classList.toggle("empty-state", !selected);
-  capturedLinkEl.title = selected || "";
-  if (selected) {
-    captureMetaEl.textContent = "Link ready for download.";
-    captureMetaEl.classList.remove("hidden");
-  } else {
-    captureMetaEl.textContent = "";
-    captureMetaEl.classList.add("hidden");
-  }
-
-  const d = state?.download || {};
-  const isBusy = d.status === "starting" || d.status === "downloading";
-  btnDownload.disabled = !hasValidSelected || isBusy;
-  const pct = d.status === "complete" ? 100 : computePercent(d);
-  progressTextEl.textContent = `${pct}%`;
-  progressBarEl.style.width = `${pct}%`;
-  downloadStateEl.textContent = statusText(d);
-  const showProgress = d.status && d.status !== "idle";
-  progressCardEl.classList.toggle("hidden", !showProgress);
-  btnOpenInline.classList.toggle("hidden", !(d?.status === "complete" && (d?.id || d?.openPath)));
-  const history = state?.history || [];
-  const historyDownloads = (Array.isArray(history) ? history : [])
-    .filter((it) => it?.kind === "download")
-    .slice(0, 12);
-  const nextHistoryKey = JSON.stringify(
-    historyDownloads.map((it) => [it.id, it.status, it.at, it.filePath || it.file || "", it.downloadId || null])
-  );
-  if (nextHistoryKey !== historyRenderKey) {
-    historyRenderKey = nextHistoryKey;
-    renderHistory(history);
-    updateHistoryExistence(history);
-  }
-}
+let donateHintHidden = true;
+let helperHintHidden = true;
+let helperMissing = false;
+let helperPollTimer = null;
 
 function send(type, extra = {}) {
   return new Promise((resolve) => {
@@ -293,273 +62,495 @@ function send(type, extra = {}) {
   });
 }
 
-async function copyText(text) {
+// --- Toast ---
+
+function hideToast() {
+  clearTimeout(toastTimer);
+  toastEl.classList.add("hidden");
+  toastMsgEl.textContent = "";
+}
+
+function showToast(message, isError = false) {
+  clearTimeout(toastTimer);
+  toastMsgEl.textContent = message;
+  toastEl.classList.toggle("error", isError);
+  toastEl.classList.remove("hidden");
+  toastTimer = setTimeout(hideToast, 6000);
+}
+
+async function copyWithFeedback(button, text) {
+  let ok = true;
   try {
     await navigator.clipboard.writeText(text);
-    return true;
   } catch {
-    return false;
+    ok = false;
+    showToast("Could not copy.", true);
+  }
+  const use = button.querySelector("use");
+  use.setAttribute("href", ok ? "#i-check" : "#i-close");
+  setTimeout(() => use.setAttribute("href", "#i-copy"), 900);
+}
+
+// --- Rendering ---
+
+const STAGE_ICONS = { empty: "play", captured: "down", active: "down", done: "check", error: "alert" };
+
+function icon(name) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+  svg.setAttribute("class", "icon");
+  svg.setAttribute("aria-hidden", "true");
+  use.setAttribute("href", `#i-${name}`);
+  svg.append(use);
+  return svg;
+}
+
+function fileBaseName(value) {
+  return String(value || "").split(/[\\/]/).filter(Boolean).pop() || "";
+}
+
+function isActive(download) {
+  return ["starting", "downloading", "saving"].includes(download?.status);
+}
+
+function percentOf(download) {
+  if (download?.status === "complete") return 100;
+  return Math.max(0, Math.min(100, Math.floor(Number(download?.progressPct) || 0)));
+}
+
+// Long Zoom names wrap after a separator instead of in the middle of a word.
+function setFileName(name) {
+  const parts = String(name).split(/(?<=_)/);
+  capturedLinkEl.replaceChildren(...parts.flatMap((part, i) => (i ? [document.createElement("wbr"), part] : [part])));
+}
+
+function formatBytes(value) {
+  const units = ["KB", "MB", "GB"];
+  let size = value / 1000;
+  let i = 0;
+  while (size >= 1000 && i < units.length - 1) {
+    size /= 1000;
+    i += 1;
+  }
+  return `${size.toFixed(i === 0 || size >= 100 ? 0 : 1)} ${units[i]}`;
+}
+
+function renderSpeed(download) {
+  const known = download.status === "downloading" && Number.isFinite(download.bytesPerSecond);
+  speedRowEl.classList.toggle("hidden", !known);
+  downloadStateEl.classList.toggle("hidden", known);
+  if (!known) return;
+  speedTextEl.textContent = `${formatBytes(download.bytesPerSecond)}/s`;
+  const received = formatBytes(download.receivedBytes);
+  sizeTextEl.textContent = download.totalBytes ? `${received} of ${formatBytes(download.totalBytes)}` : received;
+}
+
+function statusText(download) {
+  switch (download.status) {
+    case "starting": return "Preparing download...";
+    case "downloading": return "Saving to your Downloads folder";
+    case "saving": return "Moving the video to your Downloads folder";
+    case "complete": return "Saved to your computer";
+    case "open_in_tab": return "Could not save directly, so the video was opened in a new tab.";
+    case "error": return download.error || "Download failed.";
+    default: return "";
   }
 }
 
-function flashIcon(button, ok) {
-  if (!button) return;
-  const original = button.dataset.originalIcon || button.textContent;
-  button.dataset.originalIcon = original;
-  button.textContent = ok ? "✓" : "✕";
-  button.classList.toggle("success-state", !!ok);
-  button.classList.toggle("error-state", !ok);
-  setTimeout(() => {
-    button.textContent = button.dataset.originalIcon || original;
-    button.classList.remove("success-state");
-    button.classList.remove("error-state");
-  }, 900);
+// The single main button: what it does next depends on the current state.
+function mainAction() {
+  const selectionId = latestState?.selectionId || "";
+  const d = latestState?.download;
+  if (!selectionId) return "capture";
+  if (d?.status === "complete" && d.selectionId === selectionId) return "capture";
+  return "download";
 }
 
-async function refreshState() {
-  const [resState, resNative] = await Promise.all([send("GET_STATE"), send("CHECK_NATIVE_HOST")]);
-  if (resState.ok) await applyState(resState.state);
-  else showToast(resState.error || "Failed to read state", true);
-  if (resNative.ok) applyNativeStatus(resNative);
+function renderMainButton() {
+  const d = latestState?.download;
+  const active = isActive(d);
+  const action = mainAction();
+
+  let label = action === "download" ? "Download" : "Capture link";
+  if (action === "capture" && latestState?.selectionId) label = "Capture another link";
+  if (pendingOverwrite) label = "File exists. Overwrite?";
+  if (busy === "capture") label = "Capturing...";
+  if (active) label = { starting: "Preparing...", downloading: "Downloading...", saving: "Saving..." }[d.status];
+
+  btnMain.textContent = label;
+  btnMain.disabled = active || !!busy || !latestState;
+  btnMain.classList.toggle("danger", !!pendingOverwrite && !active);
+  btnRecapture.classList.toggle("hidden", active || action !== "download");
+  btnRecapture.disabled = !!busy;
 }
+
+function applyState(state) {
+  latestState = state || {};
+  const { selectedUrl = "", selectedName = "", selectionId = "", history } = latestState;
+  const d = latestState.download || {};
+  if (pendingOverwrite && pendingOverwrite !== selectionId) clearOverwriteState();
+
+  // Do not show the result of an earlier download next to a newly captured link.
+  const active = isActive(d);
+  const relevant = active || !selectionId || d.selectionId === selectionId;
+  const showDownload = relevant && !!d.status && d.status !== "idle";
+  const complete = showDownload && d.status === "complete";
+
+  let view = selectedUrl ? "captured" : "empty";
+  if (showDownload) view = active ? "active" : (complete ? "done" : "error");
+  stageEl.dataset.view = view;
+  stageIconEl.setAttribute("href", `#i-${STAGE_ICONS[view]}`);
+  progressRingEl.style.strokeDashoffset = String(100 - percentOf(d));
+  progressTextEl.textContent = `${percentOf(d)}%`;
+  renderSpeed(d);
+
+  if (showDownload) {
+    setFileName(fileBaseName(d.openPath || d.filename) || selectedName);
+    downloadStateEl.textContent = statusText(d);
+  } else if (selectedUrl) {
+    setFileName(selectedName || selectedUrl);
+    downloadStateEl.textContent = "Link captured, ready to download";
+  } else {
+    setFileName("Play your recording");
+    downloadStateEl.textContent = "Let it run for a few seconds, then capture the link.";
+  }
+  capturedLinkEl.title = selectedUrl;
+  btnCopyLink.classList.toggle("hidden", !selectedUrl || active);
+  btnOpenInline.classList.toggle("hidden", !(complete && (d.id || d.openPath)));
+  donateHintEl.classList.toggle("hidden", !(complete && DONATE_URL && !donateHintHidden));
+  renderHelperCard();
+
+  renderMainButton();
+  renderHistory(history);
+}
+
+function renderHistory(list) {
+  // Saving over the same file again is still one file, so list it once with its latest time.
+  const seen = new Set();
+  const items = (Array.isArray(list) ? list : [])
+    .filter((it) => {
+      const file = it?.filePath || it?.id;
+      if (it?.kind !== "download" || seen.has(file)) return false;
+      seen.add(file);
+      return true;
+    })
+    .slice(0, HISTORY_LIMIT);
+  const key = JSON.stringify(items.map((it) => [it.id, it.status]));
+  if (key === historyRenderKey) return;
+  historyRenderKey = key;
+
+  if (!items.length) {
+    const empty = document.createElement("div");
+    empty.className = "history-empty";
+    empty.textContent = "Recordings you save will be listed here.";
+    historyListEl.replaceChildren(empty);
+    return;
+  }
+
+  historyListEl.replaceChildren(...items.map((it) => {
+    const row = document.createElement("div");
+    const failed = it.status === "error";
+    row.className = `history-item${failed ? " failed" : ""}`;
+    row.dataset.historyId = it.id;
+
+    const tile = document.createElement("div");
+    tile.className = "history-tile";
+    tile.append(icon(failed ? "alert" : "play"));
+
+    const info = document.createElement("div");
+    info.className = "history-info";
+    const file = document.createElement("div");
+    file.className = "history-file";
+    file.textContent = fileBaseName(it.filePath || it.file) || "Recording";
+    file.title = it.filePath || it.file || "";
+    const meta = document.createElement("div");
+    meta.className = "history-meta";
+    const time = it.at ? new Date(it.at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "";
+    meta.textContent = [time, failed ? "Failed" : ""].filter(Boolean).join(" · ");
+    info.append(file, meta);
+
+    const open = document.createElement("button");
+    open.className = "icon-btn";
+    open.title = "Show file";
+    open.setAttribute("aria-label", "Show file");
+    open.append(icon("folder"));
+    open.disabled = failed;
+    row.append(tile, info, open);
+    return row;
+  }));
+  markMissingFiles(items.map((it) => String(it.id)));
+}
+
+async function markMissingFiles(ids) {
+  const token = ++historyCheckToken;
+  const res = await send("CHECK_HISTORY_EXISTS", { ids });
+  if (token !== historyCheckToken || !res.ok || !res.existsById) return;
+  for (const row of historyListEl.querySelectorAll(".history-item")) {
+    if (res.existsById[row.dataset.historyId] !== false) continue;
+    const button = row.querySelector("button");
+    button.disabled = true;
+    button.title = "File not found";
+  }
+}
+
+// --- Desktop helper ---
 
 function getOS() {
   const ua = navigator.userAgent;
   if (ua.includes("Windows")) return "windows";
   if (ua.includes("Mac")) return "mac";
-  return "other";
+  return "linux";
 }
 
-const INSTALL_SH_URL = "https://raw.githubusercontent.com/henrynguyen6677/zoom-capture-extension/master/install.sh";
+// One suggestion at a time: the donate card comes first right after a download.
+function renderHelperCard() {
+  const donateShown = !donateHintEl.classList.contains("hidden");
+  helperCardEl.classList.toggle("hidden", !helperMissing || helperHintHidden || donateShown);
+}
 
-function getSetupInfo() {
+function getUninstallCmd() {
   const os = getOS();
-  const id = chrome.runtime.id;
   if (os === "windows") {
-    return {
-      mode: "download",
-      downloadUrl: `${RELEASE_BASE}/install.bat`,
-      buttonText: "⬇ Download Windows installer",
-      instructions: "Download installer, open it, then return here to verify installation."
-    };
+    return 'Remove-Item -Recurse -Force "$env:LOCALAPPDATA\\zoom-native-host"\nreg delete "HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\com.henry.zoomcurl" /f';
   }
-  return {
-    mode: "command",
-    command: `curl -fsSL ${INSTALL_SH_URL} | bash -s -- ${id}`,
-    instructions: "Manual install command for Terminal users:"
-  };
+  const manifestDir = os === "mac"
+    ? "~/Library/Application\\ Support/Google/Chrome/NativeMessagingHosts"
+    : "~/.config/google-chrome/NativeMessagingHosts";
+  return `rm -rf ~/.config/zoom-native-host\nrm -f ${manifestDir}/com.henry.zoomcurl.json`;
 }
 
-function toFriendlyDownloadError(raw) {
-  const msg = String(raw || "").toLowerCase();
-  if (!msg) return "Download failed. Refresh recording page, capture link again, then retry.";
-  if (
-    msg.includes("curl") ||
-    msg.includes("forbidden") ||
-    msg.includes("signature") ||
-    msg.includes("expired") ||
-    msg.includes("403") ||
-    msg.includes("timeout")
-  ) {
-    return "Download failed. Refresh recording page, capture link again, then retry.";
-  }
-  return "Download failed. Refresh recording page, capture link again, then retry.";
+function applyNativeStatus({ installed = false, missing = false, error = "", probe = null }) {
+  const broken = !installed && !missing;
+  helperMissing = missing;
+  helperStatusEl.className = `status ${broken ? "warn" : "ok"}`;
+  helperStatusEl.textContent = broken ? "Helper error" : "Ready";
+  helperStatusEl.title = broken ? error : "";
+  helperDetailEl.textContent = installed
+    ? `Desktop helper ${probe?.version || ""} is installed.`
+    : (missing ? "Chrome saves your downloads. The helper is not installed." : `Desktop helper error: ${error}`);
+  $("btnInstallHelper").classList.toggle("hidden", installed);
+  $("uninstallDetails").classList.toggle("hidden", missing);
+  renderHelperCard();
 }
 
-btnCapture.addEventListener("click", async () => {
-  const res = await send("CAPTURE_FROM_ACTIVE_TAB");
-  if (res.ok) {
-    const src = res.pickedFrom || "network";
-    showToast(`Link captured from ${src}.`);
+async function checkHelper() {
+  const res = await send("CHECK_NATIVE_HOST");
+  applyNativeStatus(res);
+  return res;
+}
+
+function initSetup() {
+  if (getOS() === "windows") {
+    $("setupModeDownload").classList.remove("hidden");
+    $("setupDownloadBtn").href = `${RELEASE_BASE}/install.bat`;
   } else {
-    showToast(res.error || "Capture failed", true);
+    const command = `curl -fsSL ${INSTALL_SH_URL} | bash -s -- ${chrome.runtime.id}`;
+    $("setupModeCommand").classList.remove("hidden");
+    $("setupCommand").textContent = command;
+    if (getOS() === "linux") $("terminalName").textContent = "a terminal";
+    $("btnCopySetup").addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(command);
+        $("btnCopySetup").textContent = "Copied ✓";
+      } catch {
+        showToast("Could not copy. Open \"See the command\" and copy it there.", true);
+      }
+    });
   }
-  await refreshState();
-});
+  $("uninstallCmd").textContent = getUninstallCmd();
+}
 
-let pendingOverwrite = false;
-let overwriteTimer = null;
+// --- Actions ---
+
+async function refreshState() {
+  const revision = ++stateRevision;
+  const res = await send("GET_STATE");
+  if (revision !== stateRevision) return;
+  if (res.ok) applyState(res.state);
+  else showToast(res.error || "Could not read state.", true);
+}
+
+async function capture() {
+  if (busy) return;
+  clearOverwriteState();
+  busy = "capture";
+  renderMainButton();
+  // The minimum wait keeps a double click from also starting the download.
+  const [res] = await Promise.all([
+    send("CAPTURE_FROM_ACTIVE_TAB"),
+    new Promise((resolve) => setTimeout(resolve, 500))
+  ]);
+  busy = "";
+  if (res.ok) hideToast();
+  else showToast(res.error || "Capture failed.", true);
+  await refreshState();
+}
 
 function clearOverwriteState() {
-  pendingOverwrite = false;
-  if (overwriteTimer) clearTimeout(overwriteTimer);
-  overwriteTimer = null;
-  btnDownload.textContent = "2. Download";
-  btnDownload.classList.remove("danger-state");
+  pendingOverwrite = "";
+  clearTimeout(overwriteTimer);
 }
 
-async function doDownload() {
-  const res = await send("SMART_DOWNLOAD");
-  if (res.ok) {
-    const method = res.method || "unknown";
-    const methodLabel = {
-      native_host: "Helper",
-      open_tab: "Opened in browser"
-    }[method] || method;
+async function download() {
+  const selectionId = latestState?.selectionId;
+  if (!selectionId || busy) return;
+  busy = "download";
+  const confirmed = pendingOverwrite === selectionId;
+  clearOverwriteState();
+  renderMainButton();
 
-    if (method === "open_tab") {
-      showToast(`${methodLabel}. Install desktop helper for direct file saving.`, true);
-    } else {
-      showToast(`Download started (${methodLabel})`);
-    }
-  } else {
-    if (res.needsSetup) {
-      showToast("Install desktop helper, then click ↻ to verify.", true);
-      blinkSetupCard();
-    } else {
-      showToast(toFriendlyDownloadError(res.error), true);
-    }
-  }
-  await refreshState();
-}
-
-btnDownload.addEventListener("click", async () => {
-  // Second click = confirmed overwrite
-  if (pendingOverwrite) {
-    clearOverwriteState();
-    await doDownload();
-    return;
-  }
-
-  // Try file check (works only with native host — gracefully skip if unavailable)
   try {
-    const checkRes = await send("CHECK_FILE_EXISTS");
-    if (checkRes.ok && checkRes.exists) {
-      pendingOverwrite = true;
-      btnDownload.textContent = "File exists — tap to overwrite";
-      btnDownload.classList.add("danger-state");
-      showToast(`⚠ ${checkRes.filename} already exists. Tap again to overwrite.`, true);
-      overwriteTimer = setTimeout(() => {
-        clearOverwriteState();
-        showToast("");
-      }, 5000);
-      return;
+    if (!confirmed) {
+      const check = await send("CHECK_FILE_EXISTS", { selectionId });
+      if (latestState?.selectionId !== selectionId) return;
+      if (!check.ok) {
+        showToast(check.error || "Could not check the Downloads folder.", true);
+        return;
+      }
+      if (check.exists) {
+        pendingOverwrite = selectionId;
+        showToast(`${fileBaseName(check.filename)} is already in Downloads.`, true);
+        overwriteTimer = setTimeout(() => {
+          clearOverwriteState();
+          renderMainButton();
+        }, OVERWRITE_CONFIRM_MS);
+        return;
+      }
     }
-  } catch {
-    // Native host not available — skip file check, proceed with download
-  }
 
-  await doDownload();
-});
+    hideToast();
+    const res = await send("SMART_DOWNLOAD", { selectionId });
+    if (!res.ok) {
+      showToast(res.error || "Download failed.", true);
+    } else if (res.method === "open_tab") {
+      showToast(res.note, true);
+    }
+    await refreshState();
+  } finally {
+    busy = "";
+    renderMainButton();
+  }
+}
+
+btnMain.addEventListener("click", () => (mainAction() === "download" ? download() : capture()));
+btnRecapture.addEventListener("click", capture);
+btnCopyLink.addEventListener("click", () => copyWithFeedback(btnCopyLink, latestState?.selectedUrl || ""));
+$("btnCloseToast").addEventListener("click", hideToast);
 
 btnOpenInline.addEventListener("click", async () => {
   const res = await send("SHOW_DOWNLOADED_FILE");
-  if (res.ok) {
-    showToast("Opened download location.");
-    flashIcon(btnOpenInline, true);
-  } else {
-    showToast(res.error || "Failed to open file", true);
-    flashIcon(btnOpenInline, false);
-  }
-});
-
-btnReset.addEventListener("click", async () => {
-  const res = await send("RESET_STATE");
-  if (res.ok) {
-    showToast("State reset.");
-  } else {
-    showToast(res.error || "Reset failed", true);
-  }
-  await refreshState();
-});
-
-btnRefreshNative.addEventListener("click", async () => {
-  setupStatusPillEl.textContent = "Checking status";
-  setupStatusPillEl.className = "setup-pill checking";
-  btnRefreshNative.disabled = true;
-  btnRefreshNative.classList.add("spinning");
-  try {
-    const resNative = await send("CHECK_NATIVE_HOST");
-    if (resNative.ok) {
-      applyNativeStatus(resNative);
-      if (resNative.installed) {
-        showToast("Desktop helper detected ✓");
-      } else {
-        showToast("Desktop helper not detected. Review setup below.", true);
-      }
-    } else {
-      showToast(resNative.error || "Failed to check helper", true);
-    }
-  } finally {
-    btnRefreshNative.disabled = false;
-    btnRefreshNative.classList.remove("spinning");
-  }
-});
-
-btnCopyLink.addEventListener("click", async () => {
-  const url = latestState?.selectedUrl || "";
-  if (!url) {
-    showToast("No captured link to copy.", true);
-    flashIcon(btnCopyLink, false);
-    return;
-  }
-  const copied = await copyText(url);
-  if (copied) {
-    showToast("Link copied.");
-    flashIcon(btnCopyLink, true);
-  } else {
-    showToast("Failed to copy link.", true);
-    flashIcon(btnCopyLink, false);
-  }
+  if (!res.ok) showToast(res.error || "Could not show the file.", true);
 });
 
 historyListEl.addEventListener("click", async (ev) => {
-  const target = ev.target;
-  if (!(target instanceof HTMLElement)) return;
-  const id = target.dataset.openHistoryId;
-  if (!id) return;
-
+  const button = ev.target.closest("button");
+  if (!button) return;
+  const id = button.closest(".history-item").dataset.historyId;
   const res = await send("OPEN_HISTORY_ITEM", { id });
-  if (res.ok) {
-    showToast("Opened history item.");
-  } else {
-    showToast(res.error || "Failed to open history item.", true);
-  }
+  if (!res.ok) showToast(res.error || "Could not show the file.", true);
+});
+
+// --- Sheets: settings and helper setup ---
+
+function toggleSettings(open) {
+  settingsPanelEl.classList.toggle("hidden", !open);
+  btnSettings.setAttribute("aria-expanded", String(open));
+}
+
+function closeHelperSheet() {
+  clearTimeout(helperPollTimer);
+  helperPollTimer = null;
+  helperSheetEl.classList.add("hidden");
+}
+
+function openHelperSheet() {
+  toggleSettings(false);
+  helperSheetEl.classList.remove("hidden");
+  if (getOS() !== "windows") $("btnCopySetup").textContent = "Copy install command";
+  clearTimeout(helperPollTimer);
+  const poll = async () => {
+    const res = await checkHelper();
+    if (helperSheetEl.classList.contains("hidden")) return;
+    if (res.installed) {
+      closeHelperSheet();
+      showToast("Helper installed. Your next download will use it.");
+      return;
+    }
+    helperPollTimer = setTimeout(poll, HELPER_POLL_MS);
+  };
+  helperPollTimer = setTimeout(poll, HELPER_POLL_MS);
+}
+
+$("btnGetHelper").addEventListener("click", openHelperSheet);
+$("btnInstallHelper").addEventListener("click", openHelperSheet);
+$("btnCloseHelper").addEventListener("click", closeHelperSheet);
+$("btnHideHelper").addEventListener("click", () => {
+  helperHintHidden = true;
+  renderHelperCard();
+  chrome.storage.local.set({ [HELPER_HIDDEN_KEY]: true });
+});
+
+btnSettings.addEventListener("click", () => {
+  closeHelperSheet();
+  toggleSettings(settingsPanelEl.classList.contains("hidden"));
+});
+document.addEventListener("click", (ev) => {
+  if (!settingsPanelEl.contains(ev.target) && !btnSettings.contains(ev.target)) toggleSettings(false);
+  const opener = $("btnGetHelper").contains(ev.target) || $("btnInstallHelper").contains(ev.target);
+  if (!opener && !helperSheetEl.contains(ev.target)) closeHelperSheet();
+});
+document.addEventListener("keydown", (ev) => {
+  if (ev.key !== "Escape") return;
+  closeHelperSheet();
+  if (settingsPanelEl.classList.contains("hidden")) return;
+  toggleSettings(false);
+  btnSettings.focus();
+});
+
+$("btnReset").addEventListener("click", async () => {
+  toggleSettings(false);
+  clearOverwriteState();
+  const res = await send("RESET_STATE");
+  if (res.ok) showToast("Reset done.");
+  else showToast(res.error || "Reset failed.", true);
+  await refreshState();
+});
+
+$("btnHideDonate").addEventListener("click", () => {
+  donateHintHidden = true;
+  donateHintEl.classList.add("hidden");
+  renderHelperCard();
+  chrome.storage.local.set({ [DONATE_HIDDEN_KEY]: true });
 });
 
 chrome.runtime.onMessage.addListener((msg) => {
-  if (msg && msg.type === "STATE_UPDATE" && msg.payload) {
+  if (msg?.type === "STATE_UPDATE" && msg.payload) {
+    stateRevision += 1;
     applyState(msg.payload);
   }
 });
 
-const setupInfo = getSetupInfo();
-const setupModeDownload = document.getElementById("setupModeDownload");
-const setupModeCommand = document.getElementById("setupModeCommand");
-const setupCommandEl = document.getElementById("setupCommand");
-const btnCopySetup = document.getElementById("btnCopySetup");
-
-if (setupInfo.mode === "download") {
-  setupModeDownload.classList.remove("hidden");
-  setupDownloadBtnEl.href = setupInfo.downloadUrl;
-  setupDownloadBtnEl.textContent = setupInfo.buttonText;
-  const instrEl = document.getElementById("setupInstructions");
-  if (instrEl) instrEl.textContent = setupInfo.instructions;
-} else {
-  setupModeCommand.classList.remove("hidden");
-  setupCommandEl.textContent = setupInfo.command;
-  const instrEl = document.getElementById("setupInstructions2");
-  if (instrEl) instrEl.textContent = setupInfo.instructions;
+function refreshAll() {
+  refreshState();
+  checkHelper();
 }
 
-if (btnCopySetup) {
-  btnCopySetup.addEventListener("click", async () => {
-    const copied = await copyText(setupInfo.command || "");
-    if (copied) {
-      showToast("Install command copied ✓");
-      flashIcon(btnCopySetup, true);
-    } else {
-      showToast("Failed to copy", true);
-      flashIcon(btnCopySetup, false);
-    }
-  });
+async function init() {
+  initSetup();
+  const saved = await chrome.storage.local.get([DONATE_HIDDEN_KEY, HELPER_HIDDEN_KEY]);
+  donateHintHidden = !!saved[DONATE_HIDDEN_KEY];
+  helperHintHidden = !!saved[HELPER_HIDDEN_KEY];
+  if (DONATE_URL) {
+    for (const link of document.querySelectorAll("[data-donate]")) link.href = DONATE_URL;
+    $("donateLink").classList.remove("hidden");
+  }
+  refreshAll();
 }
-setupStatusPillEl.textContent = "Checking status";
-setupStatusPillEl.className = "setup-pill checking";
-refreshState();
 
-// Auto re-check when panel gets focus (e.g. user switches back after installing)
+init();
+
+// Re-check when the user comes back, e.g. after installing the helper.
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) refreshState();
+  if (!document.hidden) refreshAll();
 });
-window.addEventListener("focus", () => refreshState());
+window.addEventListener("focus", refreshAll);

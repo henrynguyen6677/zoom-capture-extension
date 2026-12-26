@@ -5,18 +5,25 @@ Capture Zoom recording links from your active tab and save files locally.
 ## What this extension does
 - Detects Zoom recording links from the active browser tab.
 - Lets you capture link first, then start download when you choose.
-- Uses an optional desktop helper for direct local file saving when browser download is not reliable.
+- Saves the video to your `Downloads` folder. No other install is needed.
+- Offers an optional desktop helper for faster downloads and big recordings.
 
 ## How to use
 1. Open your Zoom recording page.
 2. Start playback for a few seconds.
-3. Click **1. Capture Link**.
-4. Click **2. Download**.
+3. Click **Capture link**.
+4. The same button changes to **Download**. Click it again.
 
-If browser cannot save file directly, install desktop helper from popup and verify it with refresh button.
+You can close the panel while a recording downloads. Keep Chrome open until it finishes.
 
 ## Desktop helper
-Desktop helper runs locally on your device. It is used only for direct file saving when browser download path is blocked or unreliable.
+The helper is optional. Without it, Chrome downloads the video to a temporary private file, then copies it to `Downloads`. With it:
+
+- the video is written straight to `Downloads`, so it needs about half the free disk space
+- very fast connections can reach a higher speed; on ordinary connections the network sets the speed
+- the file is saved only when the download is complete
+
+To install it, open the panel, choose **Get the helper** and follow the steps. The panel notices by itself when the helper is ready.
 
 Review source before install:
 - extension source: https://github.com/henrynguyen6677/zoom-capture-extension
@@ -31,10 +38,12 @@ What to expect:
 ## Why permissions are needed
 - `tabs`: read active tab context when you capture from current page.
 - `webRequest`: detect media requests related to Zoom recording playback.
-- `downloads`: save files through browser when possible.
+- `downloads`: save the finished video and show it in its folder.
+- `offscreen`: keep a download running while the panel is closed.
+- `declarativeNetRequestWithHostAccess`: add the recording page's address and cookies to this extension's own download request, which Zoom requires. Other requests are not changed.
 - `scripting`: inspect active tab for media elements when network capture alone is not enough.
 - `cookies`: reuse your current browser session for recording links that require authentication.
-- `nativeMessaging`: talk to optional desktop helper for direct local saving.
+- `nativeMessaging`: talk to the desktop helper for direct local saving.
 - `<all_urls>` host access: needed because media links and supporting requests may come from different hosts during playback.
 
 ## Privacy and security
@@ -46,7 +55,7 @@ What to expect:
 ## Known limitations
 - Some recording links expire quickly.
 - If download fails, refresh recording page, capture again, then retry.
-- If browser opens link in new tab instead of saving file, install desktop helper for more reliable local saving.
+- If the link opens in a new tab instead of saving, Zoom refused the direct download. Capture the link again and retry.
 
 ## Install extension
 1. Open `chrome://extensions`.
@@ -55,15 +64,14 @@ What to expect:
 4. Select this repository folder.
 
 ## Security verification
-VirusTotal links will be added after upload finishes. Current release hashes:
+SHA-256 of the v1.3.0 helper binaries, built with Go 1.24.3 (`make -C native-host release`):
 
-- `zoom-native-host`: `a82ba40672ecd86d5767bcd07df95f1bd11062179723fab311e267422dc18c9a`
-- `zoom-native-host-darwin-amd64`: `265582d13be9c78323601afeb15797594805150e8aef7761737d8bacaaeb3260`
-- `zoom-native-host-darwin-arm64`: `6fd34aa06eea3357ff4c1f56381e1cbe67e7f7968b6901ed10a5a0ad9de19d82`
-- `zoom-native-host-linux-amd64`: `f95fce2f8f6e50ce4287427a5471cb380bf26e6e65d03584094384f34591164c`
-- `zoom-native-host-linux-arm64`: `254abbb2a09429d120879702c4e8d1c6413544e270c4e20ee70ccfcb9f72329f`
-- `zoom-native-host-windows-amd64.exe`: `c4fe848cfe00507a13f37cf12f38923e3df3ce59b219640f140d9fb2f0c6c228`
-- `zoom-native-host-windows-arm64.exe`: `cdba8fbf4248eced3d4630d59c04b5bb745da83836022b5f60a637070320b12c`
+- `zoom-native-host-darwin-amd64`: `d841d894dffc2dfdba40d4e1e03f34d0e36f629c25ec5600dd06303a6738219c`
+- `zoom-native-host-darwin-arm64`: `654712a59ecfcd1bc3cf363aaf30ab2dd0fbf9cbd0ecc5a75488852bb2af001c`
+- `zoom-native-host-linux-amd64`: `540642e5ea600ba02ecc80cbbece40769daf4db890a984bcf840d7bec3dd68c9`
+- `zoom-native-host-linux-arm64`: `e983201fbaa3a2b361b6c2cbdb47506fdc159bd1d10d385c896b4fc5e79eed1b`
+- `zoom-native-host-windows-amd64.exe`: `1b5bac8eafd0febff415071496dab9099c4a02bf0361d7031a11e6d31551cf7c`
+- `zoom-native-host-windows-arm64.exe`: `b67741b8dc58def9f668735f1017f619f5e84816bef1c8a099044ad286376928`
 
 ## Support
 - Code and issues: https://github.com/henrynguyen6677/zoom-capture-extension

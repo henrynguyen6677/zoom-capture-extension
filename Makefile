@@ -2,21 +2,25 @@ NODE := $(shell which node)
 NPX  := $(shell which npx)
 
 VERSION := $(shell $(NODE) -p "require('./manifest.json').version")
-DIST    := dist
+DIST    := build
 ZIP     := zoom-capture-extension-v$(VERSION).zip
 
-SRC_JS  := popup.js service_worker.js
+SRC_JS  := popup.js service_worker.js offscreen.js
 SRC_CSS := popup.css
-STATIC  := popup.html manifest.json icons/
+STATIC  := popup.html offscreen.html manifest.json icons/
 
-.PHONY: all clean build zip
+.PHONY: all clean check-version build zip
 
 all: zip
 
 clean:
 	rm -rf $(DIST) $(ZIP)
 
-build: clean
+check-version:
+	@grep -q '^VERSION="v$(VERSION)"$$' install.sh || { echo "install.sh version differs from manifest $(VERSION)"; exit 1; }
+	@grep -q '^set VERSION=v$(VERSION)' install.bat || { echo "install.bat version differs from manifest $(VERSION)"; exit 1; }
+
+build: check-version clean
 	@mkdir -p $(DIST)
 	@echo "Minifying JS..."
 	@for f in $(SRC_JS); do \
@@ -27,7 +31,7 @@ build: clean
 		npx --yes clean-css-cli -o $(DIST)/$$f $$f; \
 	done
 	@echo "Copying static files..."
-	@cp popup.html $(DIST)/
+	@cp popup.html offscreen.html $(DIST)/
 	@cp manifest.json $(DIST)/
 	@cp -r icons/ $(DIST)/icons/
 	@echo "Build complete -> $(DIST)/"

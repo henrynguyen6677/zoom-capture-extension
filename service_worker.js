@@ -1,5 +1,14 @@
 const STATE_KEY = "game4_state_v1";
 const NATIVE_HOST_NAME = "com.henry.zoomcurl";
+let captureAttempt = null;
+let downloadInProgress = false;
+
+const OFFSCREEN_PAGE = "offscreen.html";
+const REFERER_RULE = 1;
+const COOKIE_RULE = 2;
+const STALL_LIMIT_MS = 5 * 60 * 1000;
+// Helpers released before 1.3.0 report only whole percents, which can be far apart for a big file.
+const PERCENT_STALL_LIMIT_MS = 30 * 60 * 1000;
 
 const state = {
   linksByTab: {}, // { [tabId]: CaptureItem[] }
@@ -143,6 +152,19 @@ async function hydrateState() {
     state.history = saved.history.filter((x) => x && x.kind === "download").slice(0, 40);
   }
   if (saved.download) state.download = { ...state.download, ...saved.download };
+
+  // A helper download dies with the service worker. A browser download lives in the offscreen document.
+  const d = state.download;
+  if (isActiveDownload(d) && !(d.method === "browser" && await hasOffscreenDocument())) {
+    if (d.method === "browser") await cleanUpBrowserDownload();
+    d.status = "error";
+    d.error = "Download was interrupted. Try again.";
+    d.endedAt = now();
+  }
+}
+
+function isActiveDownload(download) {
+  return ["starting", "downloading", "saving"].includes(download.status);
 }
 
 function pushHistory(item) {
@@ -175,9 +197,9 @@ function ensureTabBucket(tabId) {
   return state.linksByTab[tabId];
 }
 
-async function addCapturedLink(tabId, input) {
+function addCapturedLink(tabId, input) {
   const item = makeCaptureItem(input);
-  if (!item || !isMediaUrl(item.url)) return;
+  if (!item || !isMediaUrl(item.url)) return false;
 
   const bucket = ensureTabBucket(tabId);
   const idx = bucket.findIndex((x) => x.url === item.url);
@@ -194,7 +216,7 @@ async function addCapturedLink(tabId, input) {
 
   bucket.sort((a, b) => b.seenAt - a.seenAt);
   state.linksByTab[tabId] = bucket.slice(0, 60);
-  await persistState();
+  return true;
 }
 
 function getBestCaptureForTab(tabId, preferredHost = "") {
@@ -225,9 +247,13 @@ function sanitizeFilenameFromUrl(url) {
     const parsed = new URL(url);
     const pathname = parsed.pathname || "";
     const last = pathname.split("/").filter(Boolean).pop() || "video.mp4";
-    const decoded = decodeURIComponent(last);
-    if (decoded.includes(".")) return decoded;
-    return `${decoded}.mp4`;
+    // The decoded segment can contain encoded separators (..%2F), so keep only a plain file name.
+    const name = decodeURIComponent(last)
+      .split(/[\\/]/).pop()
+      .replace(/[\x00-\x1f<>:"|?*]/g, "_")
+      .slice(-180)
+      .replace(/^[.\s]+|[.\s]+$/g, "") || "video.mp4";
+    return name.includes(".") ? name : `${name}.mp4`;
   } catch {
     return `video_${Date.now()}.mp4`;
   }
@@ -250,31 +276,45 @@ function uniq(values) {
   return [...new Set(values.filter(Boolean))];
 }
 
-async function buildCurlPayload() {
-  if (!state.selectedUrl) {
+function clearSelection() {
+  state.selectedUrl = "";
+  state.selectedFromTab = null;
+  state.selectedMeta = null;
+}
+
+function getSelection() {
+  const url = state.selectedUrl;
+  const tabId = state.selectedFromTab;
+  const meta = state.selectedMeta;
+  return {
+    id: url ? (meta?.captureId || JSON.stringify([tabId, url])) : "",
+    url,
+    tabId,
+    referer: meta?.referer || "",
+    pageUrl: meta?.pageUrl || ""
+  };
+}
+
+function getNativeOutput(url) {
+  // Relative to the home directory; helpers released before 1.3.0 resolve it the same way.
+  return `Downloads/${sanitizeFilenameFromUrl(url).replace(/\.mp4$/i, ".full.mp4")}`;
+}
+
+async function buildCurlPayload(selection) {
+  const { url, referer, pageUrl } = selection;
+  if (!url) {
     throw new Error("No link available to export cURL.");
   }
 
-  const referer = state.selectedMeta?.referer || "";
-  let tabUrl = "";
-  if (typeof state.selectedFromTab === "number") {
-    try {
-      const tab = await chrome.tabs.get(state.selectedFromTab);
-      tabUrl = tab?.url || "";
-    } catch {
-      tabUrl = "";
-    }
-  }
-
   const cookiePairs = uniq([
-    ...(await getCookiesForUrl(state.selectedUrl)),
+    ...(await getCookiesForUrl(url)),
     ...(referer ? await getCookiesForUrl(referer) : []),
-    ...(tabUrl ? await getCookiesForUrl(tabUrl) : [])
+    ...(pageUrl ? await getCookiesForUrl(pageUrl) : [])
   ]);
 
   const cookieHeader = cookiePairs.join("; ");
-  const output = sanitizeFilenameFromUrl(state.selectedUrl).replace(/\.mp4$/i, ".full.mp4");
-  const effectiveReferer = referer || tabUrl || "https://us06web.zoom.us/";
+  const output = getNativeOutput(url);
+  const effectiveReferer = referer || pageUrl || "https://us06web.zoom.us/";
   const headers = [
     "Accept: */*",
     "Accept-Language: en,vi;q=0.9",
@@ -291,7 +331,7 @@ async function buildCurlPayload() {
   ];
 
   return {
-    url: state.selectedUrl,
+    url,
     output,
     cookieHeader,
     headers,
@@ -299,8 +339,8 @@ async function buildCurlPayload() {
   };
 }
 
-async function buildCurlCommand() {
-  const payload = await buildCurlPayload();
+async function buildCurlCommand(selection) {
+  const payload = await buildCurlPayload(selection);
 
   const parts = [
     `curl ${sq(payload.url)} \\`
@@ -362,12 +402,16 @@ async function collectPageVideoUrls(tabId) {
   }
 }
 
-async function openUrlFromTabContext(tabId, url) {
+async function openUrlFromTabContext({ tabId, url, pageUrl }) {
+  if (typeof tabId !== "number") return false;
   try {
-    await chrome.scripting.executeScript({
+    const [result] = await chrome.scripting.executeScript({
       target: { tabId },
-      args: [url],
-      func: (u) => {
+      args: [url, pageUrl],
+      func: (u, sourcePage) => {
+        const currentPage = new URL(window.location.href);
+        currentPage.hash = "";
+        if (sourcePage && currentPage.href !== sourcePage) return false;
         const a = document.createElement("a");
         a.href = u;
         a.target = "_blank";
@@ -375,12 +419,220 @@ async function openUrlFromTabContext(tabId, url) {
         document.body.appendChild(a);
         a.click();
         a.remove();
+        return true;
       }
     });
-    return true;
+    return result?.result === true;
   } catch {
     return false;
   }
+}
+
+function isNativeHostMissing(message) {
+  const reason = message.trim().replace(/\.$/, "");
+  return reason === "Specified native messaging host not found" ||
+    reason === "Specified native messaging host host name is not registered";
+}
+
+function describeNativeError(err, fallback) {
+  return String(err?.message || err || fallback);
+}
+
+function streamNativeDownload(payload, onProgress) {
+  return new Promise((resolve, reject) => {
+    const port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
+    let settled = false;
+    let timeout = null;
+    let lastProgress = null;
+    const watchForStall = (limit) => {
+      clearTimeout(timeout);
+      timeout = setTimeout(() => finish(new Error("The connection stopped sending data. Try again.")), limit);
+    };
+    watchForStall(STALL_LIMIT_MS);
+
+    function finish(err, data) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      try { port.disconnect(); } catch {}
+      if (err) reject(err);
+      else resolve(data);
+    }
+
+    port.onMessage.addListener(async (msg) => {
+      if (settled || !msg || typeof msg !== "object") return;
+      if (msg.type === "progress") {
+        // The helper keeps reporting while a connection is stalled, so only new data counts.
+        const current = msg.receivedBytes ?? msg.percent;
+        if (current !== lastProgress) {
+          lastProgress = current;
+          watchForStall(msg.receivedBytes === undefined ? PERCENT_STALL_LIMIT_MS : STALL_LIMIT_MS);
+        }
+        try {
+          await onProgress(msg);
+        } catch (err) {
+          console.warn("Could not save download progress", err);
+        }
+      } else if (msg.type === "result") {
+        finish(null, msg);
+      }
+    });
+
+    port.onDisconnect.addListener(() => {
+      const message = chrome.runtime.lastError?.message || "Native host disconnected";
+      finish(new Error(message));
+    });
+
+    try {
+      port.postMessage({ action: "download_with_curl_stream", payload });
+    } catch (err) {
+      finish(err);
+    }
+  });
+}
+
+function applyProgress(download, progress) {
+  download.status = "downloading";
+  download.progressPct = Math.max(0, Math.min(100, Math.floor(Number(progress.percent) || 0)));
+  download.receivedBytes = Number(progress.receivedBytes) || 0;
+  download.totalBytes = Number(progress.totalBytes) || 0;
+  // Helpers released before 1.3.0 send only the percentage.
+  download.bytesPerSecond = Number.isFinite(progress.bytesPerSecond) ? progress.bytesPerSecond : null;
+}
+
+// --- Browser download: used when the desktop helper is not available ---
+
+async function hasOffscreenDocument() {
+  const contexts = await chrome.runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"] });
+  return contexts.length > 0;
+}
+
+async function cleanUpBrowserDownload() {
+  if (await hasOffscreenDocument()) await chrome.offscreen.closeDocument().catch(() => {});
+  await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [REFERER_RULE, COOKIE_RULE] });
+  try {
+    const root = await navigator.storage.getDirectory();
+    for await (const name of root.keys()) await root.removeEntry(name);
+  } catch (err) {
+    console.warn("Could not remove the temporary file", err);
+  }
+}
+
+// Zoom checks where a request comes from, so this extension's own request carries the recording page's headers.
+async function setRequestRules(payload) {
+  const header = (name, value) => ({ header: name, operation: "set", value });
+  const ownRequests = { initiatorDomains: [chrome.runtime.id], resourceTypes: ["xmlhttprequest"] };
+  const addRules = [{
+    id: REFERER_RULE,
+    action: {
+      type: "modifyHeaders",
+      requestHeaders: [
+        header("referer", payload.referer),
+        header("sec-fetch-dest", "video"),
+        header("sec-fetch-mode", "no-cors"),
+        header("sec-fetch-site", "same-site"),
+        { header: "origin", operation: "remove" }
+      ]
+    },
+    condition: ownRequests
+  }];
+  if (payload.cookieHeader) {
+    addRules.push({
+      id: COOKIE_RULE,
+      action: { type: "modifyHeaders", requestHeaders: [header("cookie", payload.cookieHeader)] },
+      condition: { ...ownRequests, requestDomains: [safeHostname(payload.url)] }
+    });
+  }
+  await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [REFERER_RULE, COOKIE_RULE], addRules });
+}
+
+async function startBrowserDownload(download, selection) {
+  await cleanUpBrowserDownload();
+  await setRequestRules(await buildCurlPayload(selection));
+  await chrome.offscreen.createDocument({
+    url: OFFSCREEN_PAGE,
+    reasons: ["BLOBS"],
+    justification: "Download the recording and hand the finished file to Chrome downloads."
+  });
+  if (state.download !== download) {
+    await cleanUpBrowserDownload();
+    throw new Error("Download was cancelled.");
+  }
+  Object.assign(download, {
+    method: "browser",
+    token: crypto.randomUUID(),
+    source: { tabId: selection.tabId, url: selection.url, pageUrl: selection.pageUrl }
+  });
+  await persistState();
+  await broadcastState();
+  chrome.runtime.sendMessage({ type: "OFFSCREEN_START", token: download.token, url: selection.url }).catch(() => {});
+}
+
+async function endBrowserDownload(download, changes) {
+  Object.assign(download, changes, { endedAt: now() });
+  await cleanUpBrowserDownload();
+  await persistState();
+  await broadcastState();
+}
+
+async function handleOffscreenMessage(msg) {
+  await stateReady;
+  const download = state.download;
+  if (download.method !== "browser" || download.token !== msg.token) return;
+
+  if (msg.type === "OFFSCREEN_PROGRESS") {
+    if (download.status !== "starting" && download.status !== "downloading") return;
+    applyProgress(download, msg.progress);
+    await persistState();
+    await broadcastState();
+    return;
+  }
+
+  if (msg.type === "OFFSCREEN_FAILED") {
+    const opened = msg.tryTab && await openUrlFromTabContext(download.source);
+    await endBrowserDownload(download, opened ? { status: "open_in_tab" } : { status: "error", error: msg.error });
+    return;
+  }
+
+  if (msg.type === "OFFSCREEN_DONE") {
+    download.status = "saving";
+    download.progressPct = 100;
+    await persistState();
+    await broadcastState();
+    try {
+      download.id = await chrome.downloads.download({
+        url: msg.blobUrl,
+        filename: download.filename.split("/").pop(),
+        conflictAction: "uniquify",
+        saveAs: false
+      });
+      await persistState();
+      await checkSavedFile(download);
+    } catch (err) {
+      await endBrowserDownload(download, { status: "error", error: String(err?.message || err) });
+    }
+  }
+}
+
+async function checkSavedFile(download) {
+  const [item] = await chrome.downloads.search({ id: download.id });
+  // Chrome may report the end twice: once here and once through downloads.onChanged.
+  if (download.status !== "saving" || !item || item.state === "in_progress") return;
+  if (item.state === "interrupted") {
+    const error = item.error === "USER_CANCELED" ? "Download was cancelled." : `Chrome could not save the file (${item.error}).`;
+    await endBrowserDownload(download, { status: "error", error });
+    return;
+  }
+  download.status = "complete";
+  pushHistory({
+    kind: "download",
+    status: "complete",
+    url: download.source.url,
+    file: item.filename,
+    filePath: item.filename,
+    downloadId: download.id
+  });
+  await endBrowserDownload(download, { filename: item.filename, openPath: item.filename });
 }
 
 async function broadcastState() {
@@ -397,6 +649,8 @@ async function getPopupState() {
     selectedUrl: state.selectedUrl,
     selectedFromTab: state.selectedFromTab,
     selectedMeta: state.selectedMeta,
+    selectionId: getSelection().id,
+    selectedName: state.selectedUrl ? sanitizeFilenameFromUrl(state.selectedUrl) : "",
     history: state.history,
     download: state.download,
     linksByTab: state.linksByTab
@@ -413,31 +667,54 @@ async function configureSidePanel() {
   }
 }
 
+const stateReady = hydrateState();
+
 chrome.runtime.onInstalled.addListener(async () => {
-  await hydrateState();
+  await stateReady;
   await configureSidePanel();
   await persistState();
 });
 
 chrome.runtime.onStartup.addListener(async () => {
-  await hydrateState();
+  await stateReady;
   await configureSidePanel();
 });
 
-hydrateState();
 configureSidePanel();
+
+async function invalidateTabCapture(tabId) {
+  await stateReady;
+  const hadLinks = !!state.linksByTab[tabId];
+  const cancelledCapture = captureAttempt?.tabId === tabId;
+  const hadSelection = state.selectedFromTab === tabId || (cancelledCapture && !!state.selectedUrl);
+  delete state.linksByTab[tabId];
+  if (cancelledCapture) captureAttempt = null;
+  if (hadSelection) clearSelection();
+  if (hadLinks || hadSelection) await persistState();
+  if (hadSelection) await broadcastState();
+}
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.status === "loading" || typeof changeInfo.url === "string") {
+    return invalidateTabCapture(tabId);
+  }
+});
+chrome.tabs.onRemoved.addListener(invalidateTabCapture);
 
 chrome.webRequest.onBeforeRequest.addListener(
   async (details) => {
     const tabId = details.tabId;
     if (tabId < 0) return;
-    await addCapturedLink(tabId, {
+    await stateReady;
+    const added = addCapturedLink(tabId, {
       url: details.url,
       initiator: details.initiator || "",
       documentUrl: details.documentUrl || "",
       type: details.type || "",
       source: "network"
     });
+    if (!added) return;
+    await persistState();
     await broadcastState();
   },
   { urls: ["<all_urls>"] }
@@ -445,10 +722,11 @@ chrome.webRequest.onBeforeRequest.addListener(
 
 // Capture request headers from media requests for replay
 chrome.webRequest.onSendHeaders.addListener(
-  (details) => {
+  async (details) => {
     const tabId = details.tabId;
     if (tabId < 0) return;
     if (!isMediaUrl(details.url)) return;
+    await stateReady;
 
     // Store headers for this URL so we can replay exact request
     const bucket = ensureTabBucket(tabId);
@@ -462,52 +740,44 @@ chrome.webRequest.onSendHeaders.addListener(
   ["requestHeaders"]
 );
 
-chrome.downloads.onCreated.addListener(async (item) => {
-  if (state.download.id !== item.id) return;
-  state.download.filename = item.filename || state.download.filename;
-  state.download.totalBytes = item.totalBytes > 0 ? item.totalBytes : state.download.totalBytes;
-  await persistState();
-  await broadcastState();
-});
-
 chrome.downloads.onChanged.addListener(async (delta) => {
-  if (state.download.id !== delta.id) return;
-
-  if (delta.totalBytes && typeof delta.totalBytes.current === "number") {
-    state.download.totalBytes = delta.totalBytes.current;
-  }
-
-  if (delta.bytesReceived && typeof delta.bytesReceived.current === "number") {
-    state.download.receivedBytes = delta.bytesReceived.current;
-  }
-
-  if (delta.state) {
-    if (delta.state.current === "in_progress") state.download.status = "downloading";
-    if (delta.state.current === "complete") {
-      state.download.status = "complete";
-      state.download.endedAt = now();
-    }
-    if (delta.state.current === "interrupted") {
-      state.download.status = "error";
-      state.download.endedAt = now();
-    }
-  }
-
-  if (delta.error && delta.error.current) {
-    state.download.error = delta.error.current;
-    state.download.status = "error";
-    state.download.endedAt = now();
-  }
-
-  await persistState();
-  await broadcastState();
+  if (!delta.state) return;
+  await stateReady;
+  if (state.download.id === delta.id) await checkSavedFile(state.download);
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg?.type?.startsWith("OFFSCREEN_")) {
+    handleOffscreenMessage(msg);
+    return false;
+  }
+
+  let ownsDownload = false;
   (async () => {
     if (!msg || !msg.type) {
       sendResponse({ ok: false, error: "Invalid message" });
       return;
+    }
+    await stateReady;
+
+    const startsDownload = msg.type === "SMART_DOWNLOAD" || msg.type === "DOWNLOAD_WITH_NATIVE_CURL";
+    const selection = getSelection();
+    if ((startsDownload || msg.type === "CHECK_FILE_EXISTS") &&
+        msg.selectionId !== undefined && msg.selectionId !== selection.id) {
+      sendResponse({ ok: false, error: "The captured link changed. Try again with the current link." });
+      return;
+    }
+    if (startsDownload) {
+      if (!/^https?:\/\//i.test(selection.url)) {
+        sendResponse({ ok: false, error: selection.url ? "Invalid download URL." : "No link available to download." });
+        return;
+      }
+      if (downloadInProgress || (state.download.method === "browser" && isActiveDownload(state.download))) {
+        sendResponse({ ok: false, error: "A download is already in progress." });
+        return;
+      }
+      ownsDownload = true;
+      downloadInProgress = true;
     }
 
     if (msg.type === "GET_STATE") {
@@ -519,84 +789,92 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.type === "CHECK_NATIVE_HOST") {
       try {
         const probe = await chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, { action: "ping" });
-        sendResponse({ ok: true, installed: true, probe: probe || null });
+        const installed = probe?.ok === true;
+        sendResponse({
+          ok: true,
+          installed,
+          missing: false,
+          probe: probe || null,
+          error: installed ? "" : (probe?.error || "Desktop helper returned an invalid response.")
+        });
       } catch (err) {
-        const raw = String(err?.message || err || "Native host unavailable");
-        const missing =
-          raw.includes("Specified native messaging host not found") ||
-          raw.includes("Native host has exited") ||
-          raw.includes("Native host disconnected") ||
-          raw.includes("Could not establish connection");
-        sendResponse({ ok: true, installed: false, missing, error: raw });
+        const error = describeNativeError(err, "Desktop helper unavailable.");
+        sendResponse({ ok: true, installed: false, missing: isNativeHostMissing(error), error });
       }
       return;
     }
 
     if (msg.type === "CAPTURE_FROM_ACTIVE_TAB") {
-      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (!tab || typeof tab.id !== "number") {
-        sendResponse({ ok: false, error: "No active tab" });
+      const attempt = { tabId: null };
+      captureAttempt = attempt;
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
+      let best = null;
+      if (captureAttempt === attempt && typeof tab?.id === "number") {
+        attempt.tabId = tab.id;
+        const domUrls = await collectPageVideoUrls(tab.id);
+        if (captureAttempt === attempt) {
+          for (const url of domUrls) {
+            addCapturedLink(tab.id, {
+              url,
+              initiator: tab.url || "",
+              documentUrl: tab.url || "",
+              type: "media",
+              source: "dom"
+            });
+          }
+          best = getBestCaptureForTab(tab.id, safeHostname(tab.url || ""));
+        }
+      }
+
+      if (captureAttempt !== attempt) {
+        sendResponse({ ok: false, error: "The page or capture changed. Capture the link again." });
         return;
       }
-
-      const domUrls = await collectPageVideoUrls(tab.id);
-      for (const u of domUrls) {
-        await addCapturedLink(tab.id, {
-          url: u,
-          initiator: tab.url || "",
-          documentUrl: tab.url || "",
-          type: "media",
-          source: "dom"
-        });
-      }
-
-      const host = safeHostname(tab.url || "");
-      const best = getBestCaptureForTab(tab.id, host);
+      captureAttempt = null;
       if (!best) {
+        clearSelection();
+        await persistState();
+        await broadcastState();
         sendResponse({
           ok: false,
-          error: "No valid video URL detected yet. Play the video for 2-3 seconds and capture again."
+          error: typeof tab?.id === "number"
+            ? "No valid video URL detected yet. Play the video for 2-3 seconds and capture again."
+            : "No active tab"
         });
         return;
       }
 
       state.selectedUrl = best.url;
       state.selectedFromTab = tab.id;
-      state.selectedMeta = {
+      const meta = {
+        captureId: crypto.randomUUID(),
+        pageUrl: normalizeUrl(tab.url || ""),
         referer: best.documentUrl || best.initiator || tab.url || "",
         source: best.source || "network",
         type: best.type || "",
         score: scoreMediaUrl(best.url)
       };
+      state.selectedMeta = meta;
 
       await persistState();
       await broadcastState();
 
       sendResponse({
         ok: true,
-        url: state.selectedUrl,
-        pickedFrom: state.selectedMeta.source,
-        score: state.selectedMeta.score
+        url: best.url,
+        pickedFrom: meta.source,
+        score: meta.score
       });
       return;
     }
 
-    if (msg.type === "SMART_DOWNLOAD") {
-      if (!state.selectedUrl) {
-        sendResponse({ ok: false, error: "No link available to download." });
-        return;
-      }
-      if (!/^https?:\/\//i.test(state.selectedUrl)) {
-        sendResponse({ ok: false, error: "Invalid download URL." });
-        return;
-      }
-
-      const filename = sanitizeFilenameFromUrl(state.selectedUrl);
-
-      state.download = {
+    if (msg.type === "SMART_DOWNLOAD" || msg.type === "DOWNLOAD_WITH_NATIVE_CURL") {
+      const smartDownload = msg.type === "SMART_DOWNLOAD";
+      const download = {
         id: null,
+        selectionId: selection.id,
         status: "starting",
-        filename,
+        filename: getNativeOutput(selection.url),
         openPath: "",
         progressPct: 0,
         totalBytes: 0,
@@ -605,220 +883,82 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         startedAt: now(),
         endedAt: 0
       };
+      state.download = download;
       await persistState();
       await broadcastState();
 
-      // --- Strategy 1: Native host (Go binary — reliable, full download) ---
-      console.log("[SMART_DOWNLOAD] Strategy 1: native host");
+      let sawProgress = false;
       try {
-        const payload = await buildCurlPayload();
-        state.download.filename = payload.output;
-        await persistState();
-        await broadcastState();
-
-        const nativeRes = await new Promise((resolve, reject) => {
-          const port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
-          let settled = false;
-
-          const finish = (err, data) => {
-            if (settled) return;
-            settled = true;
-            try { port.disconnect(); } catch {}
-            if (err) reject(err);
-            else resolve(data);
-          };
-
-          const timeout = setTimeout(() => {
-            finish(new Error("Native download timeout"));
-          }, 1000 * 60 * 60);
-
-          port.onMessage.addListener(async (msg) => {
-            if (!msg || typeof msg !== "object") return;
-            if (msg.type === "progress") {
-              const pct = Number(msg.percent);
-              if (Number.isFinite(pct)) {
-                state.download.status = "downloading";
-                state.download.progressPct = Math.max(0, Math.min(100, Math.floor(pct)));
-                await persistState();
-                await broadcastState();
-              }
-              return;
-            }
-            if (msg.type === "result") {
-              clearTimeout(timeout);
-              finish(null, msg);
-            }
-          });
-
-          port.onDisconnect.addListener(() => {
-            const err = chrome.runtime.lastError;
-            if (err) {
-              clearTimeout(timeout);
-              finish(new Error(err.message || "Native host disconnected"));
-            }
-          });
-
-          try {
-            port.postMessage({ action: "download_with_curl_stream", payload });
-          } catch (e) {
-            clearTimeout(timeout);
-            finish(new Error(String(e?.message || e)));
-          }
+        const payload = await buildCurlPayload(selection);
+        const nativeRes = await streamNativeDownload(payload, async (progress) => {
+          sawProgress = true;
+          if (state.download !== download) return;
+          applyProgress(download, progress);
+          await persistState();
+          await broadcastState();
         });
 
-        if (nativeRes?.ok) {
-          state.download.status = "complete";
-          state.download.filename = nativeRes.output || payload.output;
-          state.download.openPath = nativeRes.absOutput || "";
-          state.download.progressPct = 100;
-          state.download.endedAt = now();
-          pushHistory({
-            kind: "download",
-            status: "complete",
-            url: state.selectedUrl,
-            file: state.download.openPath || state.download.filename,
-            filePath: state.download.openPath || ""
-          });
-          await persistState();
-          await broadcastState();
-          sendResponse({ ok: true, method: "native_host", output: state.download.filename });
-          return;
+        if (!nativeRes?.ok) {
+          throw new Error(nativeRes?.error || "Desktop helper failed.");
         }
-        throw new Error(nativeRes?.error || "Native host failed");
-      } catch (nativeErr) {
-        const nativeErrMsg = String(nativeErr?.message || nativeErr || "");
-        console.log("[SMART_DOWNLOAD] Strategy 1 failed:", nativeErrMsg);
 
-        const missingNative =
-          nativeErrMsg.includes("Specified native messaging host not found") ||
-          nativeErrMsg.includes("Native host has exited") ||
-          nativeErrMsg.includes("Native host disconnected") ||
-          nativeErrMsg.includes("Could not establish connection");
-
-        if (missingNative) {
-          // Native host not installed → show setup instructions and fallback
-          state.download.status = "error";
-          state.download.error = "Helper not installed. One-time setup required.";
-          state.download.endedAt = now();
-          await persistState();
-          await broadcastState();
-          sendResponse({
-            ok: false,
-            error: "Helper not installed. One-time setup required (30 seconds).",
-            needsSetup: true
-          });
-          return;
-        }
-        // Other native error → cascade to fallback
-      }
-
-      // --- Strategy 2: Open URL in tab context (fallback) ---
-      console.log("[SMART_DOWNLOAD] Strategy 2: open in tab");
-      if (typeof state.selectedFromTab === "number") {
-        const opened = await openUrlFromTabContext(state.selectedFromTab, state.selectedUrl);
-        if (opened) {
-          state.download.status = "open_in_tab";
-          state.download.endedAt = now();
-          await persistState();
-          await broadcastState();
-          sendResponse({
-            ok: true,
-            method: "open_tab",
-            note: "Opened direct link in browser. File may be incomplete — install Native Host for reliable downloads."
-          });
-          return;
-        }
-      }
-
-      state.download.status = "error";
-      state.download.error = "Download failed. Install Helper for reliable downloads.";
-      state.download.endedAt = now();
-      await persistState();
-      await broadcastState();
-      sendResponse({ ok: false, error: state.download.error, needsSetup: true });
-      return;
-    }
-
-    if (msg.type === "DOWNLOAD_SELECTED") {
-      if (!state.selectedUrl) {
-        sendResponse({ ok: false, error: "No link available to download." });
-        return;
-      }
-
-      if (!/^https?:\/\//i.test(state.selectedUrl)) {
-        sendResponse({ ok: false, error: "Invalid download URL." });
-        return;
-      }
-
-      const filename = sanitizeFilenameFromUrl(state.selectedUrl);
-
-      state.download = {
-        id: null,
-        status: "starting",
-        filename,
-        openPath: "",
-        progressPct: 0,
-        totalBytes: 0,
-        receivedBytes: 0,
-        error: "",
-        startedAt: now(),
-        endedAt: 0
-      };
-      await persistState();
-      await broadcastState();
-
-      try {
-        const options = {
-          url: state.selectedUrl,
-          filename,
-          saveAs: false,
-          conflictAction: "uniquify"
-        };
-
-        const id = await chrome.downloads.download(options);
-
-        state.download.id = id;
-        state.download.status = "downloading";
+        download.status = "complete";
+        download.filename = nativeRes.output || payload.output;
+        download.openPath = nativeRes.absOutput || "";
+        download.progressPct = 100;
+        download.endedAt = now();
+        pushHistory({
+          kind: "download",
+          status: "complete",
+          url: selection.url,
+          file: download.openPath || download.filename,
+          filePath: download.openPath || ""
+        });
         await persistState();
         await broadcastState();
-
-        sendResponse({ ok: true, id });
+        sendResponse(smartDownload
+          ? { ok: true, method: "native_host", output: download.filename }
+          : { ok: true, output: download.filename, stdout: nativeRes.stdout || "", stderr: nativeRes.stderr || "" });
       } catch (err) {
-        const rawErr = String(err?.message || err || "Download failed");
-
-        if (rawErr.includes("SERVER_FORBIDDEN") && typeof state.selectedFromTab === "number") {
-          const opened = await openUrlFromTabContext(state.selectedFromTab, state.selectedUrl);
-          if (opened) {
-            state.download.status = "open_in_tab";
-            state.download.error = "SERVER_FORBIDDEN";
-            state.download.endedAt = now();
-            await persistState();
-            await broadcastState();
-            sendResponse({
-              ok: true,
-              fallback: "open_tab",
-              note: "Server blocked extension download, opened direct link in tab context."
-            });
+        const error = describeNativeError(err, "Desktop helper failed.");
+        const missing = isNativeHostMissing(error);
+        if (smartDownload && !sawProgress && state.download === download) {
+          try {
+            await startBrowserDownload(download, selection);
+            sendResponse({ ok: true, method: "browser" });
             return;
+          } catch (browserErr) {
+            console.warn("Could not start the browser download", browserErr);
           }
+        } else if (smartDownload && !missing && state.download === download &&
+            await openUrlFromTabContext(selection)) {
+          download.status = "open_in_tab";
+          download.endedAt = now();
+          await persistState();
+          await broadcastState();
+          sendResponse({ ok: true, method: "open_tab", note: `Opened the download link in the browser. The helper reported ${error}` });
+          return;
         }
 
-        state.download.status = "error";
-        state.download.error = rawErr;
-        state.download.endedAt = now();
+        download.status = "error";
+        download.error = missing ? "Download could not start. Try again." : error;
+        download.endedAt = now();
+        if (!smartDownload && sawProgress) {
+          pushHistory({ kind: "download", status: "error", url: selection.url, file: download.filename });
+        }
         await persistState();
         await broadcastState();
-        sendResponse({ ok: false, error: state.download.error });
+        sendResponse({ ok: false, error: download.error });
       }
       return;
     }
 
     if (msg.type === "CHECK_FILE_EXISTS") {
-      if (!state.selectedUrl) {
+      if (!selection.url) {
         sendResponse({ ok: true, exists: false });
         return;
       }
-      const filename = sanitizeFilenameFromUrl(state.selectedUrl).replace(/\.mp4$/i, ".full.mp4");
+      const filename = getNativeOutput(selection.url);
       try {
         const nativeRes = await chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, {
           action: "file_exists",
@@ -832,133 +972,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
 
-    if (msg.type === "DOWNLOAD_WITH_NATIVE_CURL") {
-      if (!state.selectedUrl) {
-        sendResponse({ ok: false, error: "No link available to download." });
-        return;
-      }
-      if (!/^https?:\/\//i.test(state.selectedUrl)) {
-        sendResponse({ ok: false, error: "Invalid download URL." });
-        return;
-      }
-
-      let sawProgress = false;
-      try {
-        const payload = await buildCurlPayload();
-        state.download = {
-          id: null,
-          status: "starting",
-          filename: payload.output,
-          openPath: "",
-          progressPct: 0,
-          totalBytes: 0,
-          receivedBytes: 0,
-          error: "",
-          startedAt: now(),
-          endedAt: 0
-        };
-        await persistState();
-        await broadcastState();
-
-        const nativeRes = await new Promise((resolve, reject) => {
-          const port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
-          let settled = false;
-
-          const finish = (err, data) => {
-            if (settled) return;
-            settled = true;
-            try {
-              port.disconnect();
-            } catch {
-              // ignore
-            }
-            if (err) reject(err);
-            else resolve(data);
-          };
-
-          const timeout = setTimeout(() => {
-            finish(new Error("Native cURL timeout"));
-          }, 1000 * 60 * 60);
-
-          port.onMessage.addListener(async (msg) => {
-            if (!msg || typeof msg !== "object") return;
-
-            if (msg.type === "progress") {
-              const pct = Number(msg.percent);
-              if (Number.isFinite(pct)) {
-                sawProgress = true;
-                state.download.status = "downloading";
-                state.download.progressPct = Math.max(0, Math.min(100, Math.floor(pct)));
-                await persistState();
-                await broadcastState();
-              }
-              return;
-            }
-
-            if (msg.type === "result") {
-              clearTimeout(timeout);
-              finish(null, msg);
-            }
-          });
-
-          port.onDisconnect.addListener(() => {
-            const err = chrome.runtime.lastError;
-            if (err) {
-              clearTimeout(timeout);
-              finish(new Error(err.message || "Native host disconnected"));
-            }
-          });
-
-          try {
-            port.postMessage({ action: "download_with_curl_stream", payload });
-          } catch (e) {
-            clearTimeout(timeout);
-            finish(new Error(String(e?.message || e)));
-          }
-        });
-
-        if (!nativeRes || !nativeRes.ok) {
-          throw new Error(nativeRes?.error || "Native host failed");
-        }
-
-        state.download.status = "complete";
-        state.download.filename = nativeRes.output || payload.output;
-        state.download.openPath = nativeRes.absOutput || "";
-        state.download.progressPct = 100;
-        state.download.endedAt = now();
-        pushHistory({
-          kind: "download",
-          status: "complete",
-          url: state.selectedUrl,
-          file: state.download.openPath || state.download.filename,
-          filePath: state.download.openPath || ""
-        });
-        await persistState();
-        await broadcastState();
-
-        sendResponse({
-          ok: true,
-          output: state.download.filename,
-          stdout: nativeRes.stdout || "",
-          stderr: nativeRes.stderr || ""
-        });
-      } catch (err) {
-        state.download.status = "error";
-        state.download.error = String(err?.message || err || "Native cURL failed");
-        state.download.endedAt = now();
-        if (sawProgress) {
-          pushHistory({ kind: "download", status: "error", url: state.selectedUrl, file: state.download.filename });
-        }
-        await persistState();
-        await broadcastState();
-        sendResponse({ ok: false, error: state.download.error });
-      }
-      return;
-    }
-
     if (msg.type === "EXPORT_CURL") {
       try {
-        const command = await buildCurlCommand();
+        const command = await buildCurlCommand(selection);
         sendResponse({ ok: true, command });
       } catch (err) {
         sendResponse({ ok: false, error: String(err?.message || err || "Export failed") });
@@ -1066,18 +1082,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
 
     if (msg.type === "RESET_STATE") {
+      if (state.download.method === "browser") await cleanUpBrowserDownload();
       state.linksByTab = {};
-      state.selectedUrl = "";
-      state.selectedFromTab = null;
-      state.selectedMeta = null;
-        state.download = {
-          id: null,
-          status: "idle",
-          filename: "",
-          openPath: "",
-          progressPct: 0,
-          totalBytes: 0,
-          receivedBytes: 0,
+      captureAttempt = null;
+      clearSelection();
+      state.download = {
+        id: null,
+        status: "idle",
+        filename: "",
+        openPath: "",
+        progressPct: 0,
+        totalBytes: 0,
+        receivedBytes: 0,
         error: "",
         startedAt: 0,
         endedAt: 0
@@ -1089,7 +1105,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
 
     sendResponse({ ok: false, error: "Unknown action" });
-  })();
+  })().catch((err) => {
+    sendResponse({ ok: false, error: String(err?.message || err || "Request failed.") });
+  }).finally(() => {
+    if (ownsDownload) downloadInProgress = false;
+  });
 
   return true;
 });

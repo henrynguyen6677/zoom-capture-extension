@@ -15,7 +15,7 @@ HOST_NAME="com.henry.zoomcurl"
 HOST_DIR="$HOME/.config/zoom-native-host"
 BINARY_NAME="zoom-native-host"
 REPO="henrynguyen6677/zoom-capture-extension"
-VERSION="v1.2.1"
+VERSION="v1.3.0"
 
 # Detect OS + Arch
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"

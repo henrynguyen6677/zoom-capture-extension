@@ -7,110 +7,134 @@
     <link rel="stylesheet" href="popup.css" />
   </head>
   <body>
+    <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+      <defs>
+        <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.6v12.8a1 1 0 0 0 1.5.9l10.4-6.4a1 1 0 0 0 0-1.8L9.5 4.7A1 1 0 0 0 8 5.6z" fill="currentColor" stroke="none"/></symbol>
+        <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4v11M7 10.5l5 5 5-5M5 20h14"/></symbol>
+        <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.7 4.7L19 7.5"/></symbol>
+        <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 5v9M12 18.6v.1"/></symbol>
+        <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2.5"/><path d="M15 9V6.5A2.5 2.5 0 0 0 12.5 4h-6A2.5 2.5 0 0 0 4 6.5v6A2.5 2.5 0 0 0 6.5 15H9"/></symbol>
+        <symbol id="i-close" viewBox="0 0 24 24"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></symbol>
+        <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2.5 2.5h6.5a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></symbol>
+        <symbol id="i-cup" viewBox="0 0 24 24"><path d="M5 9.5h11.5V15a4.5 4.5 0 0 1-4.5 4.5H9.5A4.5 4.5 0 0 1 5 15zM16.5 11h1.3a2.4 2.4 0 0 1 0 4.8h-1.4M8.5 3.5v2.5M12.5 3.5v2.5"/></symbol>
+        <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 3L5.5 13.5H11.5L10.5 21L18.5 10H12.5z"/></symbol>
+        <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v7a2.5 2.5 0 0 1-2.5 2.5H11l-4.5 4v-4A2.5 2.5 0 0 1 4 13.5z"/></symbol>
+        <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 8h8M18 8h2M4 16h2M12 16h8"/><circle cx="15" cy="8" r="2.6"/><circle cx="9" cy="16" r="2.6"/></symbol>
+      </defs>
+    </svg>
+
     <main class="app">
+      <section id="stage" class="stage" data-view="empty">
+        <header class="head">
+          <h1>Zoom Downloader</h1>
+          <span id="helperStatus" class="status checking">Checking</span>
+        </header>
 
-      <section id="captureCard" class="status-card capture-card">
-        <div class="capture-head">
-          <div class="label">Captured Link</div>
+        <div class="screen">
+          <svg class="ring" viewBox="0 0 120 120" aria-hidden="true">
+            <circle class="ring-track" cx="60" cy="60" r="52" />
+            <circle id="progressRing" class="ring-value" cx="60" cy="60" r="52" pathLength="100" />
+          </svg>
+          <svg class="icon glyph" aria-hidden="true"><use id="stageIcon" href="#i-play" /></svg>
+          <span id="progressText" class="percent"></span>
         </div>
-        <div class="row capture-row">
-          <div id="capturedLink" class="value capture-value empty-state">No link captured</div>
-          <button id="btnCopyLink" class="icon-btn" title="Copy link">⧉</button>
-        </div>
-        <div id="captureMeta" class="hint capture-meta hidden"></div>
-      </section>
 
-      <section id="progressCard" class="status-card progress-card">
-        <div class="progress-head">
-          <div class="label">Progress</div>
-          <div id="progressText" class="progress-percent">0%</div>
+        <div class="file-row">
+          <div id="capturedLink" class="file-name"></div>
+          <button id="btnCopyLink" class="icon-btn on-blue hidden" title="Copy link" aria-label="Copy link"><svg class="icon"><use href="#i-copy" /></svg></button>
         </div>
-        <div class="bar-wrap" aria-hidden="true">
-          <div id="progressBar" class="bar"></div>
-        </div>
-        <div class="row progress-row">
-          <div id="downloadState" class="hint">Ready</div>
-          <button id="btnOpenInline" class="icon-btn hidden" title="Open file location">📂</button>
-        </div>
-      </section>
-
-      <section id="setupCard" class="status-card setup-optional">
-        <div class="row">
-          <div class="label">Desktop helper <span class="optional-badge">local</span></div>
-          <button id="btnRefreshNative" class="icon-btn refresh-btn" title="Check helper status again">↻</button>
-          <div id="setupStatusPill" class="setup-pill checking">Checking status</div>
-        </div>
-        <div id="setupDetails" class="setup-details hidden">
-          <p class="setup-hint">Used only for direct file saving when browser download is not reliable. Runs locally on your device and does not need admin access.</p>
-          <div id="setupModeDownload" class="hidden">
-            <a id="setupDownloadBtn" class="btn info setup-download-btn" href="#" target="_blank" rel="noopener noreferrer">⬇ Download Installer</a>
-            <p id="setupInstructions" class="setup-instructions"></p>
+        <div class="info">
+          <p id="downloadState" class="hint"></p>
+          <div id="speedRow" class="speed-row hidden">
+            <strong id="speedText"></strong>
+            <span id="sizeText"></span>
           </div>
-          <div id="setupModeCommand" class="hidden">
-            <details class="manual-install-details">
-              <summary>Advanced manual install</summary>
-              <p id="setupInstructions2" class="setup-instructions"></p>
-              <div class="row">
-                <div id="setupCommand" class="cmd"></div>
-                <button id="btnCopySetup" class="icon-btn" title="Copy install command">⧉</button>
-              </div>
-              <a id="setupScriptLink" class="setup-link" href="https://raw.githubusercontent.com/henrynguyen6677/zoom-capture-extension/master/install.sh" target="_blank" rel="noopener noreferrer">Review install script</a>
-            </details>
-          </div>
-          <details class="transparency-details">
-            <summary>How it works</summary>
-            <ul class="transparency-list">
-              <li>Captures recording link from active browser tab.</li>
-              <li>Desktop helper saves file locally when direct browser saving is blocked.</li>
-              <li>Review both code paths before install: <a href="https://github.com/henrynguyen6677/zoom-capture-extension" target="_blank" rel="noopener noreferrer">extension source</a> and <a href="https://github.com/henrynguyen6677/zoom-capture-extension/tree/master/native-host" target="_blank" rel="noopener noreferrer">helper source</a>.</li>
-            </ul>
-          </details>
-          <p class="setup-source">Open source · <a href="https://github.com/henrynguyen6677/zoom-capture-extension" target="_blank" rel="noopener noreferrer">Extension code</a> · <a href="https://github.com/henrynguyen6677/zoom-capture-extension/tree/master/native-host" target="_blank" rel="noopener noreferrer">Helper code</a> · 5MB · no admin needed · <a href="https://github.com/henrynguyen6677/zoom-capture-extension/issues" target="_blank" rel="noopener noreferrer">Support</a></p>
-          <p class="setup-after-hint">After install, click ↻ to verify.</p>
         </div>
-        <div id="setupInstalled" class="setup-installed hidden">
-          <details class="transparency-details">
-            <summary>How it works</summary>
-            <ul class="transparency-list">
-              <li>Capture stays in browser until you choose download.</li>
-              <li>Desktop helper runs locally to save file directly.</li>
-              <li>Review both code paths: <a href="https://github.com/henrynguyen6677/zoom-capture-extension" target="_blank" rel="noopener noreferrer">extension source</a> and <a href="https://github.com/henrynguyen6677/zoom-capture-extension/tree/master/native-host" target="_blank" rel="noopener noreferrer">helper source</a>.</li>
-            </ul>
-          </details>
-          <details class="uninstall-details">
-            <summary>Uninstall helper</summary>
-            <div id="uninstallCmd" class="cmd cmd-shell"></div>
-          </details>
-        </div>
-      </section>
 
-      <section class="pad">
-        <button id="btnCapture" class="btn primary">1. Capture Link</button>
-        <button id="btnDownload" class="btn success">2. Download</button>
+        <button id="btnMain" class="btn">Capture link</button>
+        <div class="secondary">
+          <button id="btnRecapture" class="btn ghost hidden">Capture again</button>
+          <button id="btnOpenInline" class="btn ghost hidden">Show file</button>
+        </div>
       </section>
 
       <div id="toast" class="toast hidden" role="status" aria-live="polite">
         <span id="toastMsg"></span>
-        <button id="btnCloseToast" class="toast-close" title="Close">✕</button>
+        <button id="btnCloseToast" class="icon-btn" title="Close" aria-label="Close"><svg class="icon"><use href="#i-close" /></svg></button>
       </div>
 
-      <section class="status-card history-card">
-        <div class="label">History</div>
-        <div id="historyBody" class="history-body">
-          <div id="historyList" class="history-list"><div class="history-empty">No downloads yet</div></div>
+      <section id="donateHint" class="donate-card hidden">
+        <svg class="icon" aria-hidden="true"><use href="#i-cup" /></svg>
+        <div>
+          <strong>Saved you some time?</strong>
+          <button id="btnHideDonate" class="text-btn">Don't show again</button>
+        </div>
+        <a class="donate-btn" data-donate target="_blank" rel="noopener noreferrer">Donate</a>
+      </section>
+
+      <section id="helperCard" class="helper-card hidden">
+        <svg class="icon" aria-hidden="true"><use href="#i-bolt" /></svg>
+        <div>
+          <strong>Want faster downloads?</strong>
+          <p>The free helper saves big recordings straight to disk.</p>
+          <button id="btnGetHelper" class="text-btn">Get the helper</button>
+          <button id="btnHideHelper" class="text-btn quiet">Not now</button>
         </div>
       </section>
-      <div class="footer-bar">
-        <button id="btnReset" class="reset-link">Reset state</button>
-        <div class="footer-links">
-          <a href="https://github.com/henrynguyen6677/zoom-capture-extension" target="_blank" rel="noopener noreferrer" class="footer-link">Docs</a>
-          <a href="https://t.me/+OJRMPWOSwF9mZDU1" target="_blank" rel="noopener noreferrer" class="telegram-link">
-            <svg class="tg-icon" viewBox="0 0 24 24" fill="currentColor"><path d="M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0h-.056zm4.962 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472-.18 1.898-.962 6.502-1.36 8.627-.168.9-.499 1.201-.82 1.23-.696.065-1.225-.46-1.9-.902-1.056-.693-1.653-1.124-2.678-1.8-1.185-.78-.417-1.21.258-1.91.177-.184 3.247-2.977 3.307-3.23.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345-.479.33-.913.49-1.302.48-.428-.008-1.252-.241-1.865-.44-.752-.245-1.349-.374-1.297-.789.027-.216.325-.437.893-.663 3.498-1.524 5.83-2.529 6.998-3.014 3.332-1.386 4.025-1.627 4.476-1.635z"/></svg>
-            Chat support
-          </a>
-        </div>
-      </div>
 
+      <section class="recent">
+        <h2>Recent</h2>
+        <div id="historyList"></div>
+      </section>
+
+      <section id="helperSheet" class="sheet hidden" aria-labelledby="helperTitle">
+        <div class="sheet-head">
+          <h2 id="helperTitle">Get the helper</h2>
+          <button id="btnCloseHelper" class="icon-btn" title="Close" aria-label="Close"><svg class="icon"><use href="#i-close" /></svg></button>
+        </div>
+        <ul class="benefits">
+          <li><svg class="icon" aria-hidden="true"><use href="#i-check" /></svg>Up to twice as fast on very fast connections</li>
+          <li><svg class="icon" aria-hidden="true"><use href="#i-check" /></svg>Needs half the free disk space, with no temporary copy</li>
+          <li><svg class="icon" aria-hidden="true"><use href="#i-check" /></svg>Runs only on your computer, no admin access</li>
+        </ul>
+        <div id="setupModeDownload" class="hidden">
+          <a id="setupDownloadBtn" class="btn solid" target="_blank" rel="noopener noreferrer">Download installer</a>
+          <p>Then open the downloaded file.</p>
+        </div>
+        <div id="setupModeCommand" class="hidden">
+          <button id="btnCopySetup" class="btn solid">Copy install command</button>
+          <p>Then open <span id="terminalName">Terminal</span>, paste it and press Enter.</p>
+          <details>
+            <summary>See the command</summary>
+            <code id="setupCommand" class="cmd"></code>
+          </details>
+        </div>
+        <p class="waiting" role="status">Waiting for the helper. This closes by itself once it is installed.</p>
+      </section>
+
+      <section id="settingsPanel" class="sheet hidden">
+        <p id="helperDetail"></p>
+        <details>
+          <summary>How it works</summary>
+          <p>The extension finds the recording link in your active tab. It then saves the video to your Downloads folder, using your current Zoom session. With the helper installed, the helper does the saving instead of Chrome.</p>
+        </details>
+        <details id="uninstallDetails" class="hidden">
+          <summary>Uninstall helper</summary>
+          <code id="uninstallCmd" class="cmd"></code>
+        </details>
+        <div class="settings-links">
+          <a href="https://github.com/henrynguyen6677/zoom-capture-extension" target="_blank" rel="noopener noreferrer">Docs and source</a>
+          <a href="https://github.com/henrynguyen6677/zoom-capture-extension/blob/master/install.sh" target="_blank" rel="noopener noreferrer">Install script</a>
+          <button id="btnInstallHelper" class="text-btn hidden">Get the helper</button>
+          <button id="btnReset" class="text-btn">Reset</button>
+        </div>
+      </section>
+
+      <footer class="foot">
+        <a id="donateLink" class="foot-item donate hidden" data-donate target="_blank" rel="noopener noreferrer"><svg class="icon"><use href="#i-cup" /></svg>Donate</a>
+        <a class="foot-item" href="https://t.me/+OJRMPWOSwF9mZDU1" target="_blank" rel="noopener noreferrer"><svg class="icon"><use href="#i-chat" /></svg>Support</a>
+        <button id="btnSettings" class="foot-item" aria-expanded="false" aria-controls="settingsPanel"><svg class="icon"><use href="#i-sliders" /></svg>Settings</button>
+      </footer>
     </main>
 
     <script src="popup.js"></script>

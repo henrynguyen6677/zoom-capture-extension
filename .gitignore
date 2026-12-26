@@ -1,5 +1,6 @@
 .DS_Store
 dist/
+/build/
 native-host/build/
 native-host/zoom-native-host
 *.zip
