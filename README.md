@@ -55,7 +55,7 @@ What to expect:
 ## Known limitations
 - Some recording links expire quickly.
 - If download fails, refresh recording page, capture again, then retry.
-- If the link opens in a new tab instead of saving, Zoom refused the direct download. Capture the link again and retry.
+- When Zoom no longer accepts a link, the panel offers **Reload recording page**. Play the video again, then capture the new link.
 
 ## Install extension
 1. Open `chrome://extensions`.
@@ -64,14 +64,14 @@ What to expect:
 4. Select this repository folder.
 
 ## Security verification
-SHA-256 of the v1.3.0 helper binaries, built with Go 1.24.3 (`make -C native-host release`):
+SHA-256 of the v1.3.1 helper binaries, built with Go 1.24.3 (`make -C native-host release`):
 
-- `zoom-native-host-darwin-amd64`: `d841d894dffc2dfdba40d4e1e03f34d0e36f629c25ec5600dd06303a6738219c`
-- `zoom-native-host-darwin-arm64`: `654712a59ecfcd1bc3cf363aaf30ab2dd0fbf9cbd0ecc5a75488852bb2af001c`
-- `zoom-native-host-linux-amd64`: `540642e5ea600ba02ecc80cbbece40769daf4db890a984bcf840d7bec3dd68c9`
-- `zoom-native-host-linux-arm64`: `e983201fbaa3a2b361b6c2cbdb47506fdc159bd1d10d385c896b4fc5e79eed1b`
-- `zoom-native-host-windows-amd64.exe`: `1b5bac8eafd0febff415071496dab9099c4a02bf0361d7031a11e6d31551cf7c`
-- `zoom-native-host-windows-arm64.exe`: `b67741b8dc58def9f668735f1017f619f5e84816bef1c8a099044ad286376928`
+- `zoom-native-host-darwin-amd64`: `aa99a4f9539370c3455684310dd98ff7797996d0efb2243a2dd95a7a6b8408d0`
+- `zoom-native-host-darwin-arm64`: `2b4c3ece36c29ba4887ba399a29fb595be9fd6af2142c5403a973d4a8077ed69`
+- `zoom-native-host-linux-amd64`: `251d548ff251533439f43e942185ca0d65ce3c5a3f384f6616d48c8717841af5`
+- `zoom-native-host-linux-arm64`: `ac4547016ae94dd42f947329130d7d5700869047d492946e1d9a7c894f81adbb`
+- `zoom-native-host-windows-amd64.exe`: `dc55498d6813c2e1ad7e0f2a241b4a34adfbb5e647b9ba15899b2c15cb0e3cad`
+- `zoom-native-host-windows-arm64.exe`: `214415a3310665ada7ee59450c505b37acf967ef7bf001400016d0889b336908`
 
 ## Support
 - Code and issues: https://github.com/henrynguyen6677/zoom-capture-extension

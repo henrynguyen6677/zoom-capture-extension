@@ -151,7 +151,6 @@ function statusText(download) {
     case "downloading": return "Saving to your Downloads folder";
     case "saving": return "Moving the video to your Downloads folder";
     case "complete": return "Saved to your computer";
-    case "open_in_tab": return "Could not save directly, so the video was opened in a new tab.";
     case "error": return download.error || "Download failed.";
     default: return "";
   }
@@ -161,6 +160,7 @@ function statusText(download) {
 function mainAction() {
   const selectionId = latestState?.selectionId || "";
   const d = latestState?.download;
+  if (d?.status === "error" && d.needsReload && (!selectionId || d.selectionId === selectionId)) return "reload";
   if (!selectionId) return "capture";
   if (d?.status === "complete" && d.selectionId === selectionId) return "capture";
   return "download";
@@ -171,7 +171,7 @@ function renderMainButton() {
   const active = isActive(d);
   const action = mainAction();
 
-  let label = action === "download" ? "Download" : "Capture link";
+  let label = { download: "Download", reload: "Reload recording page", capture: "Capture link" }[action];
   if (action === "capture" && latestState?.selectionId) label = "Capture another link";
   if (pendingOverwrite) label = "File exists. Overwrite?";
   if (busy === "capture") label = "Capturing...";
@@ -422,8 +422,6 @@ async function download() {
     const res = await send("SMART_DOWNLOAD", { selectionId });
     if (!res.ok) {
       showToast(res.error || "Download failed.", true);
-    } else if (res.method === "open_tab") {
-      showToast(res.note, true);
     }
     await refreshState();
   } finally {
@@ -432,7 +430,20 @@ async function download() {
   }
 }
 
-btnMain.addEventListener("click", () => (mainAction() === "download" ? download() : capture()));
+async function reloadRecording() {
+  if (busy) return;
+  busy = "reload";
+  renderMainButton();
+  const [res] = await Promise.all([
+    send("RELOAD_RECORDING"),
+    new Promise((resolve) => setTimeout(resolve, 500))
+  ]);
+  busy = "";
+  if (!res.ok) showToast(res.error || "Could not reload the page.", true);
+  await refreshState();
+}
+
+btnMain.addEventListener("click", () => ({ download, reload: reloadRecording, capture })[mainAction()]());
 btnRecapture.addEventListener("click", capture);
 btnCopyLink.addEventListener("click", () => copyWithFeedback(btnCopyLink, latestState?.selectedUrl || ""));
 $("btnCloseToast").addEventListener("click", hideToast);

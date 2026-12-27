@@ -153,6 +153,9 @@ async function hydrateState() {
   }
   if (saved.download) state.download = { ...state.download, ...saved.download };
 
+  // Earlier versions opened refused links in a new tab, which Zoom always rejects.
+  if (state.download.status === "open_in_tab") state.download.status = "idle";
+
   // A helper download dies with the service worker. A browser download lives in the offscreen document.
   const d = state.download;
   if (isActiveDownload(d) && !(d.method === "browser" && await hasOffscreenDocument())) {
@@ -402,32 +405,6 @@ async function collectPageVideoUrls(tabId) {
   }
 }
 
-async function openUrlFromTabContext({ tabId, url, pageUrl }) {
-  if (typeof tabId !== "number") return false;
-  try {
-    const [result] = await chrome.scripting.executeScript({
-      target: { tabId },
-      args: [url, pageUrl],
-      func: (u, sourcePage) => {
-        const currentPage = new URL(window.location.href);
-        currentPage.hash = "";
-        if (sourcePage && currentPage.href !== sourcePage) return false;
-        const a = document.createElement("a");
-        a.href = u;
-        a.target = "_blank";
-        a.rel = "noopener noreferrer";
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        return true;
-      }
-    });
-    return result?.result === true;
-  } catch {
-    return false;
-  }
-}
-
 function isNativeHostMissing(message) {
   const reason = message.trim().replace(/\.$/, "");
   return reason === "Specified native messaging host not found" ||
@@ -560,8 +537,7 @@ async function startBrowserDownload(download, selection) {
   }
   Object.assign(download, {
     method: "browser",
-    token: crypto.randomUUID(),
-    source: { tabId: selection.tabId, url: selection.url, pageUrl: selection.pageUrl }
+    token: crypto.randomUUID()
   });
   await persistState();
   await broadcastState();
@@ -589,8 +565,7 @@ async function handleOffscreenMessage(msg) {
   }
 
   if (msg.type === "OFFSCREEN_FAILED") {
-    const opened = msg.tryTab && await openUrlFromTabContext(download.source);
-    await endBrowserDownload(download, opened ? { status: "open_in_tab" } : { status: "error", error: msg.error });
+    await endBrowserDownload(download, { status: "error", error: msg.error, needsReload: msg.needsReload === true });
     return;
   }
 
@@ -689,9 +664,12 @@ async function invalidateTabCapture(tabId) {
   const hadSelection = state.selectedFromTab === tabId || (cancelledCapture && !!state.selectedUrl);
   delete state.linksByTab[tabId];
   if (cancelledCapture) captureAttempt = null;
+  // The page is loading again, so the advice to reload it is done.
+  const reloaded = state.download.needsReload && state.download.source?.tabId === tabId;
+  if (reloaded) Object.assign(state.download, { status: "idle", error: "", needsReload: false });
   if (hadSelection) clearSelection();
-  if (hadLinks || hadSelection) await persistState();
-  if (hadSelection) await broadcastState();
+  if (hadLinks || hadSelection || reloaded) await persistState();
+  if (hadSelection || reloaded) await broadcastState();
 }
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
@@ -873,6 +851,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const download = {
         id: null,
         selectionId: selection.id,
+        source: { tabId: selection.tabId, url: selection.url, pageUrl: selection.pageUrl },
         status: "starting",
         filename: getNativeOutput(selection.url),
         openPath: "",
@@ -930,18 +909,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           } catch (browserErr) {
             console.warn("Could not start the browser download", browserErr);
           }
-        } else if (smartDownload && !missing && state.download === download &&
-            await openUrlFromTabContext(selection)) {
-          download.status = "open_in_tab";
-          download.endedAt = now();
-          await persistState();
-          await broadcastState();
-          sendResponse({ ok: true, method: "open_tab", note: `Opened the download link in the browser. The helper reported ${error}` });
-          return;
         }
 
         download.status = "error";
-        download.error = missing ? "Download could not start. Try again." : error;
+        download.error = sawProgress ? "The connection was lost. Try again." : (missing ? "Download could not start. Try again." : error);
         download.endedAt = now();
         if (!smartDownload && sawProgress) {
           pushHistory({ kind: "download", status: "error", url: selection.url, file: download.filename });
@@ -1078,6 +1049,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       sendResponse({ ok: true, existsById: out });
+      return;
+    }
+
+    if (msg.type === "RELOAD_RECORDING") {
+      const source = state.download.source;
+      const tab = typeof source?.tabId === "number" ? await chrome.tabs.get(source.tabId).catch(() => null) : null;
+      if (tab && normalizeUrl(tab.url || "") === source.pageUrl) {
+        await chrome.tabs.update(tab.id, { active: true });
+        await chrome.tabs.reload(tab.id);
+        sendResponse({ ok: true });
+        return;
+      }
+      Object.assign(state.download, { status: "idle", error: "", needsReload: false });
+      clearSelection();
+      await persistState();
+      await broadcastState();
+      sendResponse({ ok: false, error: "The recording page is no longer open. Open it again, then capture the link." });
       return;
     }
 

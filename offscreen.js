@@ -21,7 +21,7 @@ async function run({ token, url }) {
   let progressTimer = null;
   let writable = null;
   let received = 0;
-  let reachable = false; // true once Zoom has answered with something a new tab would not improve
+  let needsReload = false; // true when only a fresh link from the recording page can help
 
   const watchForStall = () => {
     clearTimeout(stallTimer);
@@ -34,10 +34,14 @@ async function run({ token, url }) {
   try {
     watchForStall();
     const response = await fetch(url, { credentials: "include", cache: "no-store", signal: abort.signal });
+    if ([401, 403, 404, 410].includes(response.status)) {
+      needsReload = true;
+      throw new Error("Zoom no longer accepts this link. Reload the recording page to get a new one.");
+    }
     if (!response.ok) throw new Error(`Zoom refused the download (HTTP ${response.status}).`);
-    reachable = true;
     if ((response.headers.get("content-type") || "").includes("text/html")) {
-      throw new Error("Zoom sent a web page instead of the video. Reload the recording and capture it again.");
+      needsReload = true;
+      throw new Error("Zoom sent a web page, not the video. Reload the recording page and check you are signed in.");
     }
 
     const total = Number(response.headers.get("content-length")) || 0;
@@ -77,7 +81,7 @@ async function run({ token, url }) {
   } catch (err) {
     clearInterval(progressTimer);
     await writable?.abort().catch(() => {});
-    await report("OFFSCREEN_FAILED", { error: describeError(err, stalled), tryTab: !reachable });
+    await report("OFFSCREEN_FAILED", { error: describeError(err, stalled), needsReload });
   } finally {
     clearTimeout(stallTimer);
   }
